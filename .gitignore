@@ -28,7 +28,11 @@ MANIFEST
 
 data/bone
 data/bone_disease_mock
-data/BTXRD
+data/BTXRD/Annotations
+data/BTXRD/images
+data/BTXRD/*.xlsx
+data/BTXRD/*.p
+data/BTXRD/*.csv
 data/OrthoFrac-XR
 data/*.jsonl
 data/*.zip

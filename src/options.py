@@ -39,7 +39,7 @@ def add_task_args(parent_parser):
                          help='Probability of simulating a missing image at train time (0=off, e.g. 0.3 = drop image on 30%% of train samples each epoch)')
     parser.add_argument('--eval_missing_image', action="store_const", const=True, default=False,
                          help='If set, also run an extra eval pass on val/test with ALL images forced missing, to measure text-only robustness')
-
+    parser.add_argument("--max_position_embeddings", type=int, default=512)
 
     return parent_parser
 

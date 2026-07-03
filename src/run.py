@@ -9,6 +9,7 @@ from eval_utils import Evaluator, evaluate_predict_output, _print_score_dicts
 from modules import ExpModule, init_trainer
 
 from options import args 
+from bone_labels import BONE_CLASS_NAMES_VI
 
 logging.basicConfig(format='%(asctime)s %(levelname)s: %(message)s', level=logging.INFO, datefmt='%m/%d %I:%M:%S %p')
 
@@ -20,21 +21,28 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import confusion_matrix, classification_report
 
-def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_names=None):
+def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_names=None,
+                            output_dir="./output"):
     """
     Executes a complete error evaluation post-training.
     """
-    os.makedirs("./output", exist_ok=True)
+    os.makedirs(output_dir, exist_ok=True)
+    labels = list(range(all_probs.shape[1]))
+    if class_names is None and len(labels) == len(BONE_CLASS_NAMES_VI):
+        class_names = [BONE_CLASS_NAMES_VI[i] for i in labels]
     
     # 1. Print Text-Based Classification Report
     print("\n" + "="*50)
     print("         POST-TRAINING ERROR ANALYSIS          ")
     print("="*50)
-    print(classification_report(all_trues, all_preds, target_names=class_names))
+    print(classification_report(
+        all_trues, all_preds, labels=labels, target_names=class_names, zero_division=0
+    ))
     
     # 2. Compute and Save Confusion Matrix Plot
-    cm = confusion_matrix(all_trues, all_preds)
-    cm_percent = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis]
+    cm = confusion_matrix(all_trues, all_preds, labels=labels)
+    row_sums = cm.sum(axis=1, keepdims=True)
+    cm_percent = np.divide(cm, row_sums, out=np.zeros_like(cm, dtype=float), where=row_sums != 0)
     
     plt.figure(figsize=(10, 8))
     sns.heatmap(
@@ -49,16 +57,27 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
     plt.xlabel('Predicted Label')
     plt.title('Normalized Confusion Matrix')
     
-    matrix_path = './output/confusion_matrix_diagnostic.png'
+    matrix_path = os.path.join(output_dir, 'confusion_matrix_diagnostic.png')
     plt.savefig(matrix_path, bbox_inches='tight')
     plt.close()
     print(f"[✓] Saved confusion matrix visualization to: {matrix_path}")
     
     # 3. Export Spreadsheet of Confidently Wrong Predictions
+    prediction_records = []
     records = []
     for i in range(len(all_hadms)):
-        t_label = all_trues[i]
-        p_label = all_preds[i]
+        t_label = int(all_trues[i])
+        p_label = int(all_preds[i])
+        prediction_record = {
+            "hadm_id": all_hadms[i], "true_class": t_label,
+            "predicted_class": p_label,
+            "confidence": float(all_probs[i][p_label]),
+            "correct": bool(t_label == p_label),
+        }
+        prediction_record.update(
+            {f"prob_class_{j}": float(p) for j, p in enumerate(all_probs[i])}
+        )
+        prediction_records.append(prediction_record)
         
         if t_label != p_label:
             records.append({
@@ -68,9 +87,13 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
                 "confidence_score": float(all_probs[i][p_label]) # How sure it was about the wrong answer
             })
             
+    predictions_path = os.path.join(output_dir, "test_predictions.csv")
+    pd.DataFrame(prediction_records).to_csv(predictions_path, index=False)
+    print(f"[✓] Exported all test predictions to: {predictions_path}")
+
     if records:
         df = pd.DataFrame(records).sort_values(by="confidence_score", ascending=False)
-        csv_path = "./output/confident_failures_audit.csv"
+        csv_path = os.path.join(output_dir, "confident_failures_audit.csv")
         df.to_csv(csv_path, index=False)
         print(f"[✓] Exported {len(df)} misclassifications to: {csv_path}\n")
     else:
@@ -125,9 +148,10 @@ def main_run(args, dm=None, seed=None):
                 continue
 
             # Compute prediction probabilities
-            probs = torch.softmax(torch.tensor(logits), dim=-1).numpy()
+            logits_cpu = logits.detach().cpu() if torch.is_tensor(logits) else torch.as_tensor(logits)
+            probs = torch.softmax(logits_cpu, dim=-1).numpy()
             preds = np.argmax(probs, axis=-1)
-            trues = torch.tensor(labels).numpy()
+            trues = labels.detach().cpu().numpy() if torch.is_tensor(labels) else np.asarray(labels)
 
             all_hadms.extend(hadms)
             all_trues.extend(trues)
@@ -140,8 +164,8 @@ def main_run(args, dm=None, seed=None):
                 all_hadms=all_hadms,
                 all_trues=np.array(all_trues),
                 all_preds=np.array(all_preds),
-                all_probs=np.vstack(all_probs)
-                # Option: pass class_names=['Normal', 'Fracture', ...] to match your data indices
+                all_probs=np.vstack(all_probs),
+                output_dir=args.output_dir,
             )
     except Exception as e:
         logging.error(f"Failed to generate diagnostics: {str(e)}")
@@ -163,5 +187,3 @@ def seed_runs(args):
 if __name__ == '__main__':
     # main_run(args, seed=3407)
     seed_runs(args)
-
-    

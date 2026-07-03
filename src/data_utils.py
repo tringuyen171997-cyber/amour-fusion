@@ -418,106 +418,107 @@ def get_X_mean(lvl2_train):
     X_mean = np.nan_to_num(X_mean,0)
     return X_mean
 
-
 # def collate_both_bone(batch):
-#     # Each item in batch is: [(x_img, x_txt), label, hadm_id, 1]
-#     # x_img: np.array of shape [1536] or None (if missing)
-#     # x_txt: list/vector of shape [1536]
-    
 #     images = []
 #     masks_img = []
+#     EMBED_DIM = 3584
 #     for b in batch:
 #         img_feat = b[0][0]
 #         if img_feat is not None and not (isinstance(img_feat, float) and np.isnan(img_feat).all()):
-#             images.append(torch.tensor(img_feat, dtype=torch.float32).unsqueeze(0)) # [1, 1536]
-#             masks_img.append(torch.ones(1).long())
+#             images.append(torch.tensor(img_feat, dtype=torch.float32).view(1, -1)) # [1, 1536]
+#             masks_img.append(torch.ones(1, 1, dtype=torch.long))                  # [1, 1] -> Keep it 2D
 #         else:
-#             images.append(torch.zeros(1, 1536, dtype=torch.float32))
-#             masks_img.append(torch.zeros(1).long())
+#             images.append(torch.zeros(1, EMBED_DIM, dtype=torch.float32))
+#             masks_img.append(torch.zeros(1, 1, dtype=torch.long))
             
-#     images = torch.stack(images) # [batch_size, 1, 1536]
-#     masks_img = torch.stack(masks_img) # [batch_size, 1]
+#     images = torch.stack(images, dim=0).squeeze(1) # [batch_size, 1, 1536]
     
+#     # CRITICAL FIX: Use torch.cat along dim=0 instead of stack+squeeze to guarantee [batch_size, 1]
+#     masks_img = torch.cat(masks_img, dim=0)        # Shape: [batch_size, 1]
+
+#     ###
 #     notes = []
 #     masks_txt = []
 #     for b in batch:
 #         txt_feat = b[0][1]
 #         if txt_feat is not None:
 #             if isinstance(txt_feat, list) and len(txt_feat) > 0:
-#                 if isinstance(txt_feat[0], (list, np.ndarray)):
-#                     notes.append(torch.tensor(txt_feat[0], dtype=torch.float32).unsqueeze(0))
-#                 else:
-#                     notes.append(torch.tensor(txt_feat, dtype=torch.float32).unsqueeze(0))
-#                 masks_txt.append(torch.ones(1).long())
+#                 feat_arr = txt_feat[0] if isinstance(txt_feat[0], (list, np.ndarray)) else txt_feat
+#                 notes.append(torch.tensor(feat_arr, dtype=torch.float32).view(1, -1))
+#                 masks_txt.append(torch.ones(1, 1, dtype=torch.long))
 #             elif isinstance(txt_feat, np.ndarray):
-#                 notes.append(torch.tensor(txt_feat, dtype=torch.float32).unsqueeze(0))
-#                 masks_txt.append(torch.ones(1).long())
+#                 notes.append(torch.tensor(txt_feat, dtype=torch.float32).view(1, -1))
+#                 masks_txt.append(torch.ones(1, 1, dtype=torch.long))
 #             else:
-#                 notes.append(torch.tensor(txt_feat, dtype=torch.float32).unsqueeze(0))
-#                 masks_txt.append(torch.ones(1).long())
+#                 notes.append(torch.tensor(txt_feat, dtype=torch.float32).view(1, -1))
+#                 masks_txt.append(torch.ones(1, 1, dtype=torch.long))
 #         else:
-#             notes.append(torch.zeros(1, 1536, dtype=torch.float32))
-#             masks_txt.append(torch.zeros(1).long())
+#             notes.append(torch.zeros(1, EMBED_DIM, dtype=torch.float32))
+#             masks_txt.append(torch.zeros(1, 1, dtype=torch.long))
             
-#     notes = torch.stack(notes) # [batch_size, 1, 1536]
-#     masks_txt = torch.stack(masks_txt) # [batch_size, 1]
+#     notes = torch.stack(notes, dim=0).squeeze(1)   # [batch_size, 1, 1536]
+    
+#     # CRITICAL FIX: Match the 2D configuration here too
+#     masks_txt = torch.cat(masks_txt, dim=0)        # Shape: [batch_size, 1]
     
 #     labels = torch.tensor([b[1] for b in batch], dtype=torch.long)
 #     hadms = [b[2] for b in batch]
     
 #     return (images, notes), labels, (masks_img, masks_txt), hadms
 
-def collate_both_bone(batch):
-    images = []
-    masks_img = []
-    EMBED_DIM = 3584
-    for b in batch:
-        img_feat = b[0][0]
-        if img_feat is not None and not (isinstance(img_feat, float) and np.isnan(img_feat).all()):
-            images.append(torch.tensor(img_feat, dtype=torch.float32).view(1, -1)) # [1, 1536]
-            masks_img.append(torch.ones(1, 1, dtype=torch.long))                  # [1, 1] -> Keep it 2D
-        else:
-            images.append(torch.zeros(1, EMBED_DIM, dtype=torch.float32))
-            masks_img.append(torch.zeros(1, 1, dtype=torch.long))
-            
-    images = torch.stack(images, dim=0).squeeze(1) # [batch_size, 1, 1536]
-    
-    # CRITICAL FIX: Use torch.cat along dim=0 instead of stack+squeeze to guarantee [batch_size, 1]
-    masks_img = torch.cat(masks_img, dim=0)        # Shape: [batch_size, 1]
-    ### debug only
-    if masks_img[0].item() == 0:
-        print("CONFIRMED: Mask is 0, model is ignoring image.")
-    else:
-        print("WARNING: Image is active!")
+def _to_2d_tensor(feat, embed_dim=3584):
+    if feat is None:
+        return None
 
-    ###
-    notes = []
-    masks_txt = []
+    arr = np.asarray(feat, dtype=np.float32)
+
+    if arr.ndim == 1:
+        arr = arr[None, :]          # [3584] -> [1, 3584]
+
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D feature, got shape {arr.shape}")
+
+    return torch.tensor(arr, dtype=torch.float32)
+
+
+def collate_both_bone(batch):
+    EMBED_DIM = 3584
+
+    img_tokens = []
+    img_masks = []
+    txt_tokens = []
+    txt_masks = []
+
     for b in batch:
-        txt_feat = b[0][1]
-        if txt_feat is not None:
-            if isinstance(txt_feat, list) and len(txt_feat) > 0:
-                feat_arr = txt_feat[0] if isinstance(txt_feat[0], (list, np.ndarray)) else txt_feat
-                notes.append(torch.tensor(feat_arr, dtype=torch.float32).view(1, -1))
-                masks_txt.append(torch.ones(1, 1, dtype=torch.long))
-            elif isinstance(txt_feat, np.ndarray):
-                notes.append(torch.tensor(txt_feat, dtype=torch.float32).view(1, -1))
-                masks_txt.append(torch.ones(1, 1, dtype=torch.long))
-            else:
-                notes.append(torch.tensor(txt_feat, dtype=torch.float32).view(1, -1))
-                masks_txt.append(torch.ones(1, 1, dtype=torch.long))
+        img_feat = _to_2d_tensor(b[0][0], EMBED_DIM)
+        txt_feat = _to_2d_tensor(b[0][1], EMBED_DIM)
+
+        if img_feat is None:
+            img_feat = torch.zeros(1, EMBED_DIM)
+            img_mask = torch.zeros(1, dtype=torch.long)
         else:
-            notes.append(torch.zeros(1, EMBED_DIM, dtype=torch.float32))
-            masks_txt.append(torch.zeros(1, 1, dtype=torch.long))
-            
-    notes = torch.stack(notes, dim=0).squeeze(1)   # [batch_size, 1, 1536]
-    
-    # CRITICAL FIX: Match the 2D configuration here too
-    masks_txt = torch.cat(masks_txt, dim=0)        # Shape: [batch_size, 1]
-    
+            img_mask = torch.ones(img_feat.size(0), dtype=torch.long)
+
+        if txt_feat is None:
+            txt_feat = torch.zeros(1, EMBED_DIM)
+            txt_mask = torch.zeros(1, dtype=torch.long)
+        else:
+            txt_mask = torch.ones(txt_feat.size(0), dtype=torch.long)
+
+        img_tokens.append(img_feat)
+        img_masks.append(img_mask)
+        txt_tokens.append(txt_feat)
+        txt_masks.append(txt_mask)
+
+    images = pad_sequence(img_tokens, batch_first=True)      # [B, N_img, 3584]
+    notes = pad_sequence(txt_tokens, batch_first=True)       # [B, N_txt, 3584]
+
+    masks_img = pad_sequence(img_masks, batch_first=True)    # [B, N_img]
+    masks_txt = pad_sequence(txt_masks, batch_first=True)    # [B, N_txt]
+
     labels = torch.tensor([b[1] for b in batch], dtype=torch.long)
     hadms = [b[2] for b in batch]
-    
+
     return (images, notes), labels, (masks_img, masks_txt), hadms
 
 

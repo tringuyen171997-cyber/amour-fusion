@@ -1,104 +1,195 @@
-# Multimodal fusion of Electronic Health Record for Clinical Prediction Tasks
+# ARMOUR Fusion for Vietnamese bone-tumour classification
 
-This repository contains code for clinical predictions by fusing multimodal Electronic Health Record (EHR) data. We examine two common modalities from EHR data: structured physiological measurements, and unstructured free-text clinical notes; and six prediction tasks: in-ICU/hospital mortality, length-of-stay over 3/7 days, MS/APR-DRG. The model we used is denoted as **A**ttention-based c**R**oss-**MO**dal f**U**sion with cont**R**ast (ARMOUR), which leverages Transformer attention layers and cross-modal contrastive alignment to achieve better fusion results. By using a modality-specific [MOD] token, ARMOUR can accommodate cases/samples with missing modality in the input by using [MOD] representation as a proxy. We examine ARMOUR in two experimental regimes that include or exclude cases with missing modality. 
+This repository adapts ARMOUR from EHR time-series prediction to nine-class
+bone-tumour classification. The active pipeline combines a Vietnamese
+preclinical note and an optional X-ray image.
 
-![ARMOUR](assets/model.png)
+> Research only. Predictions are not diagnoses and must not guide patient care
+> without prospective validation and review by qualified clinicians.
 
-## 0. Setup env
+## Current flow
 
-We run all our experiments with `python==3.8.12` and the main packages are:
-
-```
-numpy==1.21.4
-pandas==1.3.4
-scikit-learn==1.0.1
-torch==1.10.0
-pytorch-lightning==1.5.4
-```
-
-## 1. Prepare Data
-
-### 1.1 Cohort extraction
-
-Scripts used to extract cohorts are in the folder `data/cohort`. For risk stratification tasks, we used the cohort from MIMIC-Extract, where we retrieved the `statics` table from their released `all_hourly_data.h5` file. For the DRG tasks, we queried MIMIC-III on BigQuery using the provided SQL: `cohort-ms-drg.sql` and `cohort-apr-drg.sql`. Then `clean-cohort.ipynb` can be used to clean the cohorts and obtain train/val/test splits. We followed MIMIC-Extract to handle the cohort for the four risk prediction tasks. 
-
-### 1.2 Input data extraction
-
-The below scripts extract the input measurements and notes for the cohorts. They require  `all_hourly_data.h5` from MIMIC-Extract and `NOTEEVENTS.csv.gz` from the MIMIC-III database. You can change the flags in shell scripts accordingly. 
-
-```sh
-cd data
-# extract data for risk pred
-bash prepare_data_risk.sh 
-
-# extract data for drg
-bash prepare_data_drg.sh 
+```text
+metadata CSV
+  ├─ clinical_note ─┐
+  └─ image_path ────┴─ Qwen2.5-VL hidden states (3584 dimensions)
+                         ├─ notes_encoded.p
+                         └─ images_encoded.p
+                                  ↓
+                 projections + self/cross attention
+                                  ↓
+                         9-class prediction
 ```
 
-With the raw cohort and data, `trim-cohort.ipynb` can be used to obtain the cohort variation where all cases have both modalities available. 
+The model supports image+text training and text-only inference. In text-only
+mode, image features are zero-filled and their attention mask is zero.
+`--img_dropout_prob` can simulate this condition during training.
 
-### 1.3 Encode clinical notes
+## Classes
 
-Finally, we encoded clinical notes using [CLS] tokens of ClinicalBERT, which are obtained by running the script below. Notice it requires GPU for running BERT, and you may adjust the batch size according to your device.
+| ID | Vietnamese label |
+|---:|---|
+| 0 | Nang xương đơn độc |
+| 1 | U xơ xương |
+| 2 | U màng sụn xương |
+| 3 | Đa u màng sụn xương di truyền |
+| 4 | U màng sụn hoạt dịch khớp |
+| 5 | U tế bào khổng lồ xương |
+| 6 | Ung thư xương (Osteosarcoma) |
+| 7 | Khối u xương lành tính khác |
+| 8 | Khối u xương ác tính khác / Tổn thương choán chỗ |
 
-```sh
-# this require gpu 
-bash encode_text.sh 
+The runtime mapping is in `src/bone_labels.py`. Keep it fixed when preparing
+private hospital data.
+
+## Data
+
+The metadata CSV must contain:
+
+```csv
+SUBJECT_ID,HADM_ID,ICUSTAY_ID,clinical_note,image_path,label,split
 ```
 
+- `HADM_ID` joins metadata to encoded features.
+- `image_path` is relative to the metadata CSV directory.
+- `label` is an integer from 0 to 8.
+- `split` is `train`, `val`, or `test`.
 
+Do not allow one patient, duplicated note, or duplicated image to cross splits.
+The current synthetic notes need manual review: some records contain corrupted
+or non-Vietnamese content, implausible statements, and label-revealing phrases.
+Synthetic performance validates the pipeline, not expected hospital performance.
 
-## 2. Evaluating checkpoints 
+Run all commands from the repository root:
 
-We provide the model checkpoints for the six tasks, trained under two data regimes that either exclude or include cases with missing input modality. Below are the example for in-hospital mortality prediction under two evaluation setups. The script will load the pytorch-lightning checkpoint that can be downloaded from [gdrive](https://drive.google.com/drive/folders/1-0WQy04lwVOlqtrcEVLvLfOsByIOfdgL?usp=sharing), and print out model hyperparameters and evaluation scores. Options for other tasks can be found in `src/options.py`. 
-
-```sh
-# cohort w/o missing modality
-python src/evaluate.py --task mort_hosp -T --load_ckpt /path/to/cohortWithoutMM/mort_hosp/0.912.ckpt
-
-## this should print out the following
-# Results on TEST SET (4732 cases)
-# Eval results
-# AUCROC  AUCPR   F1      ACC
-# 0.912   0.621   0.481   0.928
-
-
-# cohort w/ missing modality
-python src/evaluate.py --task mort_hosp --load_ckpt /path/to/cohortWithMM/mort_hosp/0.915.ckpt
-
-## this should print out the following
-# Results on TEST SET (4790 cases)
-# Eval results
-# AUCROC  AUCPR   F1      ACC
-# 0.915   0.645   0.582   0.916
-
+```bash
+cd /root/amour-fusion
 ```
 
+Use the project environment containing PyTorch, PyTorch Lightning,
+transformers, pandas, scikit-learn, Pillow, matplotlib, and seaborn.
+Qwen2.5-VL encoding is GPU-intensive.
 
+## 1. Encode notes and images
 
-## 3. Training from scratch
+```bash
+python src/encode_data.py \
+  --metadata_csv data/BTXRD/processed_metadata.csv \
+  --output_notes data/BTXRD/notes_encoded.p \
+  --output_images data/BTXRD/images_encoded.p \
+  --model_id Qwen/Qwen2.5-VL-7B-Instruct
+```
 
-You can also train the model from scratch and you can add other functions, eg, making inferences and saving intermediate models, using the example script. Below is an example to train the model for in-hospital mortality prediction on cohort without missing modality (trimmed) using the tuned hyperparameters. These hyperparameters are available through the provided checkpoints (see last section).
+`--use_mock` creates random features for smoke tests only. Never use it for
+experiments or inference.
 
-```sh
+The current encoder retains up to 128 text tokens and 256 image-prompt tokens
+from Qwen's last hidden layer. Changing the model, prompt, pooling, or limits
+changes the feature distribution and requires full re-encoding and retraining.
 
+## 2. Train
+
+```bash
 python src/run.py \
-    --task mort_hosp -T \
-    --note_encode_name ClinicalBERT \
-    --modality both \
-    --dropout 0.2 \
-    --wd 0.0001 \
-    --num_attention_heads 4 \
-    --intermediate_multiplier 2 \
-    --ts_size 64 \
-    --dropout_grud 0.6 \
-    -C --queue_size 8000 \
-    --contrast_embed_dim 128 \
-    --temp 0.075 \
-    --alpha 0.5
+  --task bone_class \
+  --modality both \
+  --metadata_csv data/BTXRD/processed_metadata.csv \
+  --txt_encode_path data/BTXRD/notes_encoded.p \
+  --img_encode_path data/BTXRD/images_encoded.p \
+  --img_feat_dim 3584 \
+  --txt_feat_dim 3584 \
+  --ts_size 128 \
+  --batch_size 16 \
+  --lr 1e-4 \
+  --dropout 0.2 \
+  --patience 10 \
+  --epochs 100
 ```
 
+Train robustness to missing images and evaluate text-only performance:
 
+```bash
+python src/run.py \
+  --task bone_class --modality both \
+  --metadata_csv data/BTXRD/processed_metadata.csv \
+  --txt_encode_path data/BTXRD/notes_encoded.p \
+  --img_encode_path data/BTXRD/images_encoded.p \
+  --img_dropout_prob 0.3 \
+  --eval_missing_image
+```
 
+Test imbalance methods separately before combining them:
 
+```bash
+# Moderate minority oversampling
+python src/run.py ... --use_weighted_sampler --sampler_smoothing 0.2
 
+# Weighted cross-entropy without the sampler
+python src/run.py ... --use_weighted_loss
+```
+
+Checkpoint selection uses validation macro-F1. Report accuracy, macro-F1,
+per-class precision/recall/F1, and variation across multiple seeds.
+
+## 3. Audit classes 1 and 4
+
+After training, `src/run.py` writes:
+
+- `output/test_predictions.csv`: every prediction and all probabilities;
+- `output/confident_failures_audit.csv`: errors sorted by confidence;
+- `output/confusion_matrix_diagnostic.png`: confusion matrix.
+
+```bash
+python src/analyze_classes.py \
+  --predictions output/test_predictions.csv \
+  --metadata data/BTXRD/processed_metadata.csv \
+  --focus-classes 1 4
+```
+
+`output/class_audit/` contains bootstrap confidence intervals, incoming and
+outgoing confusion counts, every case involving class 1 or 4, split counts,
+duplicate-note leakage, conflicting labels, empty notes, and suspicious script.
+Review `focus_cases.csv` manually with a clinician.
+
+## 4. End-to-end inference
+
+Image plus text:
+
+```bash
+python src/inference_test.py \
+  --checkpoint output/model/both/bone_class/<run>/<checkpoint>.ckpt \
+  --text-file example_note.txt \
+  --image example_xray.jpg
+```
+
+Text only:
+
+```bash
+python src/inference_test.py \
+  --checkpoint output/model/both/bone_class/<run>/<checkpoint>.ckpt \
+  --text "Bệnh nhân nam, 20 tuổi, đau và sưng vùng đầu dưới xương đùi..."
+```
+
+Default output:
+
+```text
+Dự đoán: lớp 6 — Ung thư xương (Osteosarcoma)
+```
+
+Add `--verbose` for every softmax probability. These values are not calibrated
+clinical confidence; calibration requires real target-hospital validation data.
+
+## Before private hospital data arrives
+
+1. Remove corrupted, duplicated, label-revealing, and implausible notes.
+2. Ask clinicians to review every class-1/class-4 example and confusion.
+3. Compare paired input against forced text-only evaluation.
+4. Run multiple seeds or stratified cross-validation; six class-1 test samples
+   cannot provide a stable performance estimate.
+5. Freeze preprocessing, label mapping, Qwen version/prompt, and an untouched
+   evaluation protocol.
+6. Evaluate that frozen baseline on hospital data before fine-tuning. Split real
+   data by patient and, when possible, acquisition period/site.
+
+The original EHR time-series modules remain for reference, but are not the active
+BTXRD workflow documented here.

@@ -71,9 +71,20 @@ def main():
                         attention_mask=text_inputs["attention_mask"],
                         output_hidden_states=True
                     )
+                    print('text : ',text_inputs['input_ids'].shape)
                     # Average pool text tokens to get a single note embedding
-                    last_hidden = outputs.hidden_states[-1][0] # shape [seq_len, hidden_dim]
-                    text_emb = last_hidden.mean(dim=0).cpu().numpy().tolist()
+                    # last_hidden = outputs.hidden_states[-1][0] # shape [seq_len, hidden_dim]
+                    # text_emb = last_hidden.mean(dim=0).cpu().numpy().tolist()
+                    ### new 03-Jul-2026 test getting full patches embedding features.
+                    last_hidden = outputs.hidden_states[-1][0]          # [seq_len, 3584]
+                    print('text :' ,outputs.hidden_states[-1].shape)
+                    attn_mask = text_inputs["attention_mask"][0].bool()
+
+                    token_hidden = last_hidden[attn_mask]               # remove padding
+                    token_hidden = token_hidden[:128]                   # limit length
+
+                    text_emb = token_hidden.cpu().float().numpy()
+                    ###
             except Exception as ex:
                 print(f"Error encoding text for HADM_ID {hadm_id}: {ex}. Using random mockup.")
                 text_emb = np.random.randn(1536).tolist()
@@ -113,7 +124,14 @@ def main():
                         with torch.inference_mode():
                             # Use the model as a whole; it returns hidden states
                             outputs = model(**inputs, output_hidden_states=True)
-                            img_emb = outputs.hidden_states[-1].mean(dim=1).squeeze().cpu().numpy()
+                            # img_emb = outputs.hidden_states[-1].mean(dim=1).squeeze().cpu().numpy()
+                            ## 03-Jul-2026
+                            hidden = outputs.hidden_states[-1][0]               # [seq_len, 3584]
+                            print('img :' ,inputs.input_ids.shape)
+                            print('img :' ,outputs.hidden_states[-1].shape)
+                            hidden = hidden[:256]                               # simple first version
+                            img_emb = hidden.cpu().float().numpy()
+                            ###
                         del outputs, inputs # Explicitly free references
                         torch.cuda.empty_cache()
                             

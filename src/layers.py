@@ -307,38 +307,42 @@ class BertEncoder(nn.Module):
         layer = BertEncoderLayer(
             hidden_size=hidden_size,
             num_attention_heads=config.num_attention_heads,
-            intermediate_size=int(hidden_size*config.intermediate_multiplier),
+            intermediate_size=int(hidden_size * config.intermediate_multiplier),
             dropout=config.dropout,
         )
         self.hidden_size = hidden_size
-
         self.layers = _get_clones(layer, num_layer)
 
-        self.pos_type = 'sinusoid'
+        self.max_position_embeddings = getattr(config, "max_position_embeddings", 512)
+        self.pos_type = "sinusoid"
         self._init_pos_embed(self.pos_type)
 
+    def _init_pos_embed(self, pos_type="sinusoid"):
+        max_position_embeddings = self.max_position_embeddings
 
-    def _init_pos_embed(self, pos_type='sinusoid'):
+        d_model = self.hidden_size
+        pe = torch.zeros(max_position_embeddings, d_model)
+        position = torch.arange(0, max_position_embeddings, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+        )
 
-        max_position_embeddings = 128
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0)
 
-        if pos_type == 'absolute':
-            self.position_embeddings = nn.Embedding(max_position_embeddings, self.hidden_size)
-            self.register_buffer("position_ids", torch.arange(max_position_embeddings).expand((1, -1)))
-        elif pos_type == 'sinusoid':
-            d_model = self.hidden_size
-            pe = torch.zeros(max_position_embeddings, d_model)
-            position = torch.arange(0, max_position_embeddings, dtype=torch.float).unsqueeze(1)
-            div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
-            pe[:, 0::2] = torch.sin(position * div_term)
-            pe[:, 1::2] = torch.cos(position * div_term)
-            pe = pe.unsqueeze(0)
-            self.register_buffer('pe', pe, persistent=False)
+        self.register_buffer("pe", pe, persistent=False)
 
     def forward(self, hidden_states, attention_mask=None):
-
         length = hidden_states.size(1)
-        hidden_states = hidden_states + self.pe[:, :length]
+
+        if length > self.pe.size(1):
+            raise ValueError(
+                f"Sequence length {length} exceeds max_position_embeddings "
+                f"{self.pe.size(1)}. Increase --max_position_embeddings."
+            )
+
+        hidden_states = hidden_states + self.pe[:, :length].to(hidden_states.device)
 
         for layer in self.layers:
             hidden_states = layer(hidden_states, attention_mask)

@@ -28,55 +28,6 @@ def _get_hp(hparam):
     return hp 
 
 def main():
-
-    # dm = ExpDataModule(args)
-    # dm.setup()
-
-    # model = ExpModule.load_from_checkpoint(checkpoint_path=args.load_ckpt, strict=False)
-    # if args.task != 'bone_class' and hasattr(model.model, 'grud'):
-    #     model.model.grud._init_x_mean(dm.X_mean)
-
-    # if torch.cuda.is_available():
-    #     model.model.cuda()
-    # model.model.eval()
-
-    # if hasattr(model.model.fusion, 'train_stage'): model.model.fusion.train_stage=False 
-
-    # hp = _get_hp(model.hparams)
-    # logging.info(f'Loaded ckpt from {args.load_ckpt} with hparams:')
-    # print(str(hp))
-    # print()
-
-
-    # trainer = init_trainer(args)
-
-    # dloaders = {
-    #     'train': dm.train_dataloader(),
-    #     'val': dm.val_dataloader(),
-    #     'test': dm.test_dataloader(),
-    # }
-
-    # outputs = {
-    #     fold: trainer.predict(model, dataloaders=dloaders[fold])
-    #     for fold in ['train', 'val', 'test']
-    # }
-
-    # dsizes = {
-    #     fold: len(dset)
-    #     for fold, dset in zip(['train', 'val', 'test'], [dm.train_dataset, dm.val_dataset, dm.test_dataset])
-    # }
-        
-    # print()
-    # print()
-
-    # for fold in ['train', 'val', 'test']:
-
-    #     print(f'Results on {fold.upper()} SET ({dsizes[fold]} cases)')
-
-    #     _ = evaluate_predict_output(outputs[fold], args.task)
-
-    #     print()
-
     # 1. Initialize the model manually with your current args
     # This avoids the automated load_from_checkpoint constructor mismatch
     model = ExpModule(args) 
