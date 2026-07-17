@@ -28,6 +28,7 @@ MANIFEST
 
 data/bone
 data/bone_disease_mock
+data/private
 data/BTXRD/Annotations
 data/BTXRD/images
 data/BTXRD/*.xlsx

@@ -398,19 +398,108 @@ class FusionModel(nn.Module):
 
         self.cross_encoder = CrossEncoder(config)
 
-        # output layer 
-        self.output_layer = nn.Sequential(
-            nn.Dropout(config.dropout),
-            nn.Linear(ts_size+txt_size, ts_size+txt_size),
-            nn.Tanh(),
-            nn.Linear(ts_size+txt_size, Y)
-        )
+        self.multitask = bool(getattr(config, 'multitask', False))
+        self.icd_only = bool(getattr(config, 'icd_only', False))
+        self.icd_loss_weight = float(getattr(config, 'icd_loss_weight', 1.0))
+        self.hier_icd_beta = float(getattr(config, 'hier_icd_beta', 0.0))
+        self.icd_label_embed_alpha = float(getattr(config, 'icd_label_embed_alpha', 0.5))
+        self.icd_label_embed_temp = float(getattr(config, 'icd_label_embed_temp', 0.2))
+        self.icd_label_attention = bool(getattr(config, 'icd_label_attention', False))
+        self.icd_label_attention_alpha = float(getattr(config, 'icd_label_attention_alpha', 1.0))
 
-        if hasattr(config, 'class_weights') and config.class_weights is not None:
-            weights_tensor = torch.tensor(config.class_weights, dtype=torch.float32)
-            self.criterion = nn.CrossEntropyLoss(weight=weights_tensor)
+        if self.multitask:
+            group_classes = int(getattr(config, 'group_num_classes', Y))
+            icd_classes = int(getattr(config, 'icd_num_classes', 0))
+            if group_classes <= 0 or icd_classes <= 0:
+                raise ValueError("multitask requires group_num_classes and icd_num_classes > 0")
+
+            self.output_layer_group = nn.Sequential(
+                nn.Dropout(config.dropout),
+                nn.Linear(ts_size + txt_size, ts_size + txt_size),
+                nn.Tanh(),
+                nn.Linear(ts_size + txt_size, group_classes),
+            )
+            self.output_layer_icd = nn.Sequential(
+                nn.Dropout(config.dropout),
+                nn.Linear(ts_size + txt_size, ts_size + txt_size),
+                nn.Tanh(),
+                nn.Linear(ts_size + txt_size, icd_classes),
+            )
+
+            label_embeddings = getattr(config, 'icd_label_embeddings', None)
+            self.use_icd_label_embeddings = label_embeddings is not None and self.icd_label_embed_alpha != 0.0
+            self.use_icd_label_attention = label_embeddings is not None and self.icd_label_attention
+            if self.use_icd_label_embeddings or self.use_icd_label_attention:
+                label_embeddings = torch.as_tensor(label_embeddings, dtype=torch.float32)
+                if label_embeddings.ndim != 2 or label_embeddings.size(0) != icd_classes:
+                    raise ValueError(
+                        f"icd_label_embeddings must have shape [{icd_classes}, D], got {tuple(label_embeddings.shape)}"
+                    )
+                final_dim = ts_size + txt_size
+                self.register_buffer('icd_label_embeddings', label_embeddings, persistent=True)
+                if self.use_icd_label_embeddings:
+                    self.icd_label_proj = nn.Sequential(
+                        nn.Linear(label_embeddings.size(1), final_dim),
+                        nn.LayerNorm(final_dim),
+                    )
+                    self.icd_patient_proj = nn.Sequential(
+                        nn.Linear(final_dim, final_dim),
+                        nn.LayerNorm(final_dim),
+                    )
+                if self.use_icd_label_attention:
+                    if ts_size != txt_size:
+                        raise ValueError("--icd_label_attention requires --ts_size and --txt_size to be equal.")
+                    self.icd_query_proj = nn.Sequential(
+                        nn.Linear(label_embeddings.size(1), ts_size),
+                        nn.LayerNorm(ts_size),
+                    )
+                    self.icd_label_attn = BertAttention(
+                        hidden_size=ts_size,
+                        num_attention_heads=config.num_attention_heads,
+                        attention_probs_dropout_prob=config.dropout,
+                        ctx_dim=ts_size,
+                    )
+                    self.icd_label_attn_mlp = BertMLP(
+                        ts_size, int(ts_size * config.intermediate_multiplier), config.dropout
+                    )
+                    self.icd_label_token_scorer = nn.Sequential(
+                        nn.Dropout(config.dropout),
+                        nn.Linear(ts_size, 1),
+                    )
+            else:
+                self.icd_label_embeddings = None
+
+            icd_to_group = getattr(config, 'icd_to_group', None)
+            if self.hier_icd_beta > 0:
+                if icd_to_group is None or len(icd_to_group) != icd_classes:
+                    raise ValueError(
+                        f"hier_icd_beta requires icd_to_group length {icd_classes}, got {icd_to_group}"
+                    )
+                self.register_buffer(
+                    'icd_to_group', torch.tensor(icd_to_group, dtype=torch.long), persistent=False
+                )
+            else:
+                self.icd_to_group = None
+
+            self.criterion_group = nn.CrossEntropyLoss()
+            if hasattr(config, 'icd_class_weights') and config.icd_class_weights is not None:
+                icd_weights = torch.tensor(config.icd_class_weights, dtype=torch.float32)
+                self.criterion_icd = nn.CrossEntropyLoss(weight=icd_weights, ignore_index=-100)
+            else:
+                self.criterion_icd = nn.CrossEntropyLoss(ignore_index=-100)
         else:
-            self.criterion = nn.CrossEntropyLoss()
+            self.output_layer = nn.Sequential(
+                nn.Dropout(config.dropout),
+                nn.Linear(ts_size + txt_size, ts_size + txt_size),
+                nn.Tanh(),
+                nn.Linear(ts_size + txt_size, Y),
+            )
+
+            if hasattr(config, 'class_weights') and config.class_weights is not None:
+                weights_tensor = torch.tensor(config.class_weights, dtype=torch.float32)
+                self.criterion = nn.CrossEntropyLoss(weight=weights_tensor)
+            else:
+                self.criterion = nn.CrossEntropyLoss()
 
 
     def _init_cls(self, config):
@@ -462,9 +551,47 @@ class FusionModel(nn.Module):
 
         final_hidden = torch.cat([cls_ts, cls_txt], -1)
 
-        logits = self.output_layer(final_hidden)
+        if self.multitask:
+            logits_group = self.output_layer_group(final_hidden)
+            logits_icd_raw = self.output_layer_icd(final_hidden)
 
-        # loss = nn.CrossEntropyLoss()(logits, target)
+            if self.use_icd_label_embeddings:
+                patient_for_label = F.normalize(self.icd_patient_proj(final_hidden), dim=-1)
+                labels_for_label = F.normalize(self.icd_label_proj(self.icd_label_embeddings), dim=-1)
+                label_similarity_logits = patient_for_label @ labels_for_label.t()
+                label_similarity_logits = label_similarity_logits / max(self.icd_label_embed_temp, 1e-6)
+                logits_icd_raw = logits_icd_raw + self.icd_label_embed_alpha * label_similarity_logits
+
+            if self.use_icd_label_attention:
+                patient_tokens = torch.cat([hidden_ts, hidden_txt], dim=1)
+                patient_mask = None
+                if ts_attn_mask is not None and txt_attn_mask is not None:
+                    patient_mask = torch.cat([ts_attn_mask, txt_attn_mask], dim=1)
+                label_queries = self.icd_query_proj(self.icd_label_embeddings)
+                label_queries = label_queries.unsqueeze(0).expand(final_hidden.size(0), -1, -1)
+                label_context = self.icd_label_attn(label_queries, patient_tokens, patient_mask)
+                label_context = self.icd_label_attn_mlp(label_context)
+                label_attention_logits = self.icd_label_token_scorer(label_context).squeeze(-1)
+                logits_icd_raw = logits_icd_raw + self.icd_label_attention_alpha * label_attention_logits
+
+            if self.hier_icd_beta > 0:
+                group_log_probs = F.log_softmax(logits_group, dim=-1)
+                hierarchy_adjustment = group_log_probs[:, self.icd_to_group.to(logits_group.device)]
+                logits_icd = logits_icd_raw + self.hier_icd_beta * hierarchy_adjustment
+            else:
+                logits_icd = logits_icd_raw
+
+            target_group = target[:, 0].long()
+            target_icd = target[:, 1].long()
+            loss_group = self.criterion_group(logits_group, target_group)
+            if (target_icd >= 0).any():
+                loss_icd = self.criterion_icd(logits_icd, target_icd)
+            else:
+                loss_icd = logits_icd.sum() * 0.0
+            loss = loss_icd if self.icd_only else loss_group + self.icd_loss_weight * loss_icd
+            return {"group": logits_group, "icd": logits_icd}, loss
+
+        logits = self.output_layer(final_hidden)
         loss = self.criterion(logits, target)
 
         return logits, loss
@@ -711,7 +838,17 @@ def init_model(config):
     elif task == 'apr_drg':
         Y = 849 
     elif task == 'bone_class':
-        Y = 9 # 9 classes for bone disease classification
+        if getattr(config, 'multitask', False):
+            Y = int(getattr(config, 'group_num_classes', 0) or getattr(config, 'num_classes', 0) or 0)
+            if Y <= 0 or int(getattr(config, 'icd_num_classes', 0) or 0) <= 0:
+                raise ValueError("multitask bone_class requires group_num_classes and icd_num_classes")
+        else:
+            Y = int(getattr(config, 'num_classes', 0) or 0)
+            if Y <= 0:
+                raise ValueError(
+                    "bone_class requires --num_classes > 0 or metadata-based inference "
+                    "in ExpDataModule before model initialization."
+                )
     else:
         Y = 2 
 

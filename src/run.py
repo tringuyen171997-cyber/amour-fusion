@@ -14,12 +14,25 @@ from bone_labels import BONE_CLASS_NAMES_VI
 logging.basicConfig(format='%(asctime)s %(levelname)s: %(message)s', level=logging.INFO, datefmt='%m/%d %I:%M:%S %p')
 
 import os
+import json
 import numpy as np
 import pandas as pd
 import torch
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import confusion_matrix, classification_report
+
+def load_class_names(label_map_path=""):
+    if not label_map_path:
+        return None
+    if not os.path.exists(label_map_path):
+        raise FileNotFoundError(f"Label map not found: {label_map_path}")
+    with open(label_map_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    id_to_label = payload.get("id_to_label", payload)
+    items = sorted((int(k), str(v)) for k, v in id_to_label.items())
+    return [name for _, name in items]
+
 
 def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_names=None,
                             output_dir="./output"):
@@ -35,9 +48,10 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
     print("\n" + "="*50)
     print("         POST-TRAINING ERROR ANALYSIS          ")
     print("="*50)
-    print(classification_report(
-        all_trues, all_preds, labels=labels, target_names=class_names, zero_division=0
-    ))
+    report_kwargs = {"labels": labels, "zero_division": 0}
+    if class_names is not None and len(class_names) == len(labels):
+        report_kwargs["target_names"] = class_names
+    print(classification_report(all_trues, all_preds, **report_kwargs))
     
     # 2. Compute and Save Confusion Matrix Plot
     cm = confusion_matrix(all_trues, all_preds, labels=labels)
@@ -99,6 +113,39 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
     else:
         print("[!] Amazing! No misclassifications found on this split.")
 
+
+
+def init_backbone_from_checkpoint(model, ckpt_path):
+    if not ckpt_path:
+        return
+    if not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Backbone checkpoint not found: {ckpt_path}")
+
+    checkpoint = torch.load(ckpt_path, map_location="cpu")
+    state_dict = checkpoint.get("state_dict", checkpoint)
+    current = model.state_dict()
+    filtered = {}
+    skipped = []
+    for key, value in state_dict.items():
+        if "output_layer" in key:
+            skipped.append(key)
+            continue
+        if key in current and tuple(current[key].shape) == tuple(value.shape):
+            filtered[key] = value
+        else:
+            skipped.append(key)
+
+    missing, unexpected = model.load_state_dict(filtered, strict=False)
+    print(
+        f"[init_backbone_ckpt] loaded {len(filtered)} tensors from {ckpt_path}; "
+        f"skipped {len(skipped)} incompatible/head tensors"
+    )
+    if unexpected:
+        print(f"[init_backbone_ckpt] unexpected keys: {unexpected[:10]}")
+    head_missing = [k for k in missing if "output_layer" in k]
+    if head_missing:
+        print("[init_backbone_ckpt] classifier head left randomly initialized")
+
 def main_run(args, dm=None, seed=None):
 
     if seed is not None:
@@ -108,7 +155,9 @@ def main_run(args, dm=None, seed=None):
     if dm is None:
         dm = ExpDataModule(args)
         dm.setup()
+    class_names = load_class_names(getattr(args, 'label_map_path', ''))
     model = ExpModule(args)
+    init_backbone_from_checkpoint(model, getattr(args, 'init_backbone_ckpt', ''))
 
     if args.task != 'bone_class' and args.modality != 'text' and getattr(args, 'baseline_type', None) != 'early':
         model.model.grud._init_x_mean(dm.X_mean)
@@ -166,6 +215,7 @@ def main_run(args, dm=None, seed=None):
                 all_preds=np.array(all_preds),
                 all_probs=np.vstack(all_probs),
                 output_dir=args.output_dir,
+                class_names=class_names,
             )
     except Exception as e:
         logging.error(f"Failed to generate diagnostics: {str(e)}")

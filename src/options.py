@@ -22,6 +22,39 @@ def add_task_args(parent_parser):
     parser.add_argument("--txt_encode_path", type=str, default="data/bone_disease_mock/notes_encoded.p")
     parser.add_argument("--img_feat_dim", type=int, default=3584)
     parser.add_argument("--txt_feat_dim", type=int, default=3584)
+    parser.add_argument("--num_classes", type=int, default=0,
+                        help="Number of output classes for bone_class. 0 means infer from metadata label column.")
+    parser.add_argument("--label_map_path", type=str, default="",
+                        help="Optional JSON label map created by private metadata preprocessing.")
+    parser.add_argument("--max_total_img_tokens", type=int, default=256,
+                        help="Cap concatenated image tokens per sample after loading encoded image rows. 0 disables cap.")
+    parser.add_argument("--multitask", action="store_const", const=True, default=False,
+                        help="For bone_class, train shared fusion backbone with group and ICD heads.")
+    parser.add_argument("--icd_only", action="store_const", const=True, default=False,
+                        help="With --multitask, fine-tune/evaluate only ICD-labeled samples and optimize ICD MacroF1.")
+    parser.add_argument("--multitask_score", type=str, default="icd", choices=["icd", "group", "avg"],
+                        help="Validation/checkpoint score for multitask bone_class runs.")
+    parser.add_argument("--group_label_col", type=str, default="label_group")
+    parser.add_argument("--icd_label_col", type=str, default="label_icd")
+    parser.add_argument("--group_num_classes", type=int, default=0)
+    parser.add_argument("--icd_num_classes", type=int, default=0)
+    parser.add_argument("--icd_loss_weight", type=float, default=1.0)
+    parser.add_argument("--hier_icd_beta", type=float, default=0.0,
+                        help="Soft hierarchy strength: ICD logits += beta * log P(parent group). 0 disables.")
+    parser.add_argument("--use_icd_weighted_loss", action="store_const", const=True, default=False,
+                        help="For multitask bone_class, apply smoothed inverse-frequency class weights to ICD loss.")
+    parser.add_argument("--icd_weight_smoothing", type=float, default=0.5,
+                        help="Exponent for ICD loss weights. 0 disables weighting, 1 is full inverse frequency.")
+    parser.add_argument("--icd_label_embed_path", type=str, default="",
+                        help="Optional pickle/CSV containing ICD label description embeddings with columns icd_id and vector.")
+    parser.add_argument("--icd_label_embed_alpha", type=float, default=0.5,
+                        help="Weight for ICD description similarity logits added to the learned ICD classifier logits.")
+    parser.add_argument("--icd_label_embed_temp", type=float, default=0.2,
+                        help="Temperature for normalized patient-to-label embedding similarity logits.")
+    parser.add_argument("--icd_label_attention", action="store_const", const=True, default=False,
+                        help="Use ICD label descriptions as attention queries over fused patient text/image tokens.")
+    parser.add_argument("--icd_label_attention_alpha", type=float, default=1.0,
+                        help="Weight for label-wise attention ICD logits added to the learned classifier logits.")
 
     # Imbalance-handling toggles for bone_class. Default both OFF so you can
     # A/B test: sampler alone, loss-weight alone, both, or neither.
@@ -40,6 +73,10 @@ def add_task_args(parent_parser):
     parser.add_argument('--eval_missing_image', action="store_const", const=True, default=False,
                          help='If set, also run an extra eval pass on val/test with ALL images forced missing, to measure text-only robustness')
     parser.add_argument("--max_position_embeddings", type=int, default=512)
+    parser.add_argument("--max_img_tokens", type=int, default=128)
+    parser.add_argument("--max_txt_tokens", type=int, default=128)
+    parser.add_argument("--max_images_per_sample", type=int, default=4,
+                        help="Encoder-time cap for number of images encoded per sample when image_paths is a list.")
 
     return parent_parser
 
@@ -88,6 +125,8 @@ def add_train_args(parent_parser):
     parser.add_argument('--debug', '-D', action="store_const", const=True, default=False)
 
     parser.add_argument('--load_ckpt', "-L", default="", type=str)
+    parser.add_argument('--init_backbone_ckpt', default="", type=str,
+                        help="Initialize compatible non-head weights from a previous bone_class checkpoint, e.g. Nhóm bệnh -> ICD.")
     
     return parent_parser
 

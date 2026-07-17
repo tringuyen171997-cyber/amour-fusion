@@ -83,7 +83,7 @@ class Evaluator:
             self.score_main = 'auroc'
         else:
             self.score_func = _multiclass_scores
-            self.score_main = 'acc'
+            self.score_main = 'f1_macro' if task == 'bone_class' else 'acc'
 
 
     def eval_all_scores(self, logits, y, print_out=False):
@@ -103,7 +103,7 @@ class Evaluator:
 
     def get_ypred_from_logits(self, logits):
 
-        if self.score_main == 'acc':
+        if self.score_main in {'acc', 'f1_macro'}:
             y_pred = torch.argmax(logits, -1)
         else:
             assert logits.size(-1) == 2
