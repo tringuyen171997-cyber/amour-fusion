@@ -14,13 +14,14 @@ def _print_score_dicts(score_dicts, args):
     
     metrics, nums = [], []
     for metric, scores in collected.items():
-        metrics.append(metric.upper())
+        metrics.append(metric.upper().replace("ICD_", "DIAGNOSIS_"))
         nums.append( '{:.3f} ({:.4f})'.format(np.mean(scores), np.std(scores)) )
 
     ## print
     print(f'\nSpreaded scores for {args.task} with {args.modality} on {len(score_dicts)} runs')
     for k, v in collected.items():
-        print(k)
+        display_key = k.upper().replace("ICD_", "DIAGNOSIS_").lower()
+        print(display_key)
         print([f'{i:.5f}' for i in v])
     print()
 

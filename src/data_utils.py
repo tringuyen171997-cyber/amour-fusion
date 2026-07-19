@@ -2,12 +2,14 @@ import numpy as np
 import pandas as pd 
 from tqdm import tqdm
 
-import torch, os, pickle
+import torch, os, pickle, re
 
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset, DataLoader
 
 import pytorch_lightning as pl
+
+from icd_utils import infer_id_to_icd_code
 
 
 
@@ -55,7 +57,7 @@ def _append_capped_feature(store, hadm, feat, max_tokens, embed_dim=3584):
     store[hadm] = arr if existing is None else np.concatenate([existing, arr], axis=0)
 
 
-def load_bone_text_features(path, max_tokens=128):
+def load_bone_text_features(path, max_tokens=128, embed_dim=3584):
     df = load_encoded_pickle_or_shards(path)
     out = {}
     for record in df.to_dict('records'):
@@ -66,6 +68,8 @@ def load_bone_text_features(path, max_tokens=128):
         arr = np.asarray(feat)
         if arr.ndim == 1:
             arr = arr[None, :]
+        if arr.ndim != 2 or arr.shape[-1] != embed_dim:
+            raise ValueError(f"Expected text feature [N, {embed_dim}], got {arr.shape}")
         if max_tokens and max_tokens > 0:
             arr = arr[:max_tokens]
         out[hadm] = np.asarray(arr, dtype=np.float16)
@@ -74,13 +78,13 @@ def load_bone_text_features(path, max_tokens=128):
     return out
 
 
-def load_bone_image_features(path, max_tokens=256):
+def load_bone_image_features(path, max_tokens=256, embed_dim=3584):
     if not os.path.isdir(path):
         df = load_encoded_pickle_or_shards(path)
         by_hadm = {}
         for record in df.to_dict('records'):
             hadm = str(record.get('HADM_ID'))
-            _append_capped_feature(by_hadm, hadm, record.get('vector'), max_tokens=max_tokens)
+            _append_capped_feature(by_hadm, hadm, record.get('vector'), max_tokens=max_tokens, embed_dim=embed_dim)
         del df
         print(f"[load_bone_image_features] loaded {len(by_hadm)} HADM_IDs from pickle")
         return by_hadm
@@ -103,7 +107,7 @@ def load_bone_image_features(path, max_tokens=256):
             if feat is None:
                 missing_hadms.add(hadm)
                 continue
-            _append_capped_feature(by_hadm, hadm, feat, max_tokens=max_tokens)
+            _append_capped_feature(by_hadm, hadm, feat, max_tokens=max_tokens, embed_dim=embed_dim)
         if shard_idx % 20 == 0 or shard_idx == len(shard_paths):
             print(f"[load_bone_image_features] loaded {shard_idx}/{len(shard_paths)} shards; "
                   f"compacted {len(by_hadm)} HADM_IDs")
@@ -148,7 +152,7 @@ class ExpDataModule(pl.LightningDataModule):
                 inferred_group_classes = int(metadata_df[self.group_label_col].astype(int).max()) + 1
                 icd_labeled = metadata_df[metadata_df[self.icd_label_col].astype(int) >= 0]
                 if len(icd_labeled) == 0:
-                    raise ValueError(f"{args.metadata_csv} has no ICD-labeled rows for multitask eval/training.")
+                    raise ValueError(f"{args.metadata_csv} has no diagnosis-labeled rows for multitask eval/training.")
                 inferred_icd_classes = int(icd_labeled[self.icd_label_col].astype(int).max()) + 1
 
                 if getattr(args, 'group_num_classes', 0) in (0, None):
@@ -164,12 +168,27 @@ class ExpDataModule(pl.LightningDataModule):
                     ][self.group_label_col].astype(int)
                     icd_to_group.append(0 if len(subset) == 0 else int(subset.value_counts().idxmax()))
                 args.icd_to_group = icd_to_group
+                if 'label_icd_text' in metadata_df.columns:
+                    inferred_fine_labels = infer_id_to_icd_code(
+                        metadata_df,
+                        icd_label_col=self.icd_label_col,
+                        code_col='label_icd_text',
+                        num_classes=args.icd_num_classes,
+                    )
+                else:
+                    inferred_fine_labels = [str(i) for i in range(args.icd_num_classes)]
+                args.fine_label_is_icd = all(
+                    re.fullmatch(r"[A-Z]\d{2}", str(label).upper())
+                    for label in inferred_fine_labels
+                )
+                args.icd_id_to_label = inferred_fine_labels if args.fine_label_is_icd else None
+                args.fine_id_to_label = inferred_fine_labels
                 print(f"[multitask] inferred group classes={args.group_num_classes}, "
-                      f"ICD classes={args.icd_num_classes}")
+                      f"diagnosis classes={args.icd_num_classes}")
                 if getattr(args, 'icd_only', False):
                     before = len(metadata_df)
                     metadata_df = icd_labeled.copy()
-                    print(f"[icd_only] using {len(metadata_df)}/{before} rows with ICD labels")
+                    print(f"[diagnosis_only] using {len(metadata_df)}/{before} rows with diagnosis labels")
             else:
                 if getattr(args, 'icd_only', False):
                     raise ValueError("--icd_only requires --multitask.")
@@ -183,16 +202,22 @@ class ExpDataModule(pl.LightningDataModule):
                         f"{args.metadata_csv}: inferred {inferred_num_classes}"
                     )
             self.max_total_img_tokens = getattr(args, 'max_total_img_tokens', 256)
+            self.img_feat_dim = getattr(args, 'img_feat_dim', 3584)
+            self.txt_feat_dim = getattr(args, 'txt_feat_dim', 3584)
             # Filter rows by split
             self.train_df = metadata_df[metadata_df['split'] == 'train']
             self.val_df = metadata_df[metadata_df['split'] == 'val']
             self.test_df = metadata_df[metadata_df['split'] == 'test']
             
             self.data_txt = load_bone_text_features(
-                args.txt_encode_path, max_tokens=getattr(args, 'max_txt_tokens', 128)
+                args.txt_encode_path,
+                max_tokens=getattr(args, 'max_txt_tokens', 128),
+                embed_dim=getattr(args, 'txt_feat_dim', 3584),
             )
             self.data_img = load_bone_image_features(
-                args.img_encode_path, max_tokens=self.max_total_img_tokens
+                args.img_encode_path,
+                max_tokens=self.max_total_img_tokens,
+                embed_dim=getattr(args, 'img_feat_dim', 3584),
             )
                 
             self.my_collate_fn = collate_both_bone
@@ -250,6 +275,8 @@ class ExpDataModule(pl.LightningDataModule):
                     multitask=getattr(self, 'multitask', False),
                     group_label_col=getattr(self, 'group_label_col', 'label_group'),
                     icd_label_col=getattr(self, 'icd_label_col', 'label_icd'),
+                    img_feat_dim=getattr(self, 'img_feat_dim', 3584),
+                    txt_feat_dim=getattr(self, 'txt_feat_dim', 3584),
                 )
                 for cohort_df, is_train in zip(cohort_df_list, is_train_flags)
             ]
@@ -327,9 +354,9 @@ class ExpDataModule(pl.LightningDataModule):
                         sample_weights.append(float(group_weights[group_label]))
 
                 print(f"[use_weighted_sampler multitask] group counts: {group_counts.tolist()}")
-                print(f"[use_weighted_sampler multitask] ICD counts: {icd_counts.tolist()}")
+                print(f"[use_weighted_sampler multitask] diagnosis counts: {icd_counts.tolist()}")
                 print(f"[use_weighted_sampler multitask] group smoothing={self.sampler_smoothing}, "
-                      f"icd smoothing={getattr(self, 'icd_weight_smoothing', self.sampler_smoothing)}")
+                      f"diagnosis smoothing={getattr(self, 'icd_weight_smoothing', self.sampler_smoothing)}")
             else:
                 train_labels = [int(sample[1]) for sample in self.train_dataset.data]
                 class_counts = np.bincount(train_labels, minlength=max(train_labels) + 1)
@@ -382,6 +409,8 @@ class ExpDataModule(pl.LightningDataModule):
             multitask=getattr(self, 'multitask', False),
             group_label_col=getattr(self, 'group_label_col', 'label_group'),
             icd_label_col=getattr(self, 'icd_label_col', 'label_icd'),
+            img_feat_dim=getattr(self, 'img_feat_dim', 3584),
+            txt_feat_dim=getattr(self, 'txt_feat_dim', 3584),
         )
         return DataLoader(forced_missing_dataset, batch_size=batch_size, shuffle=False, collate_fn=self.my_collate_fn)
 
@@ -732,8 +761,22 @@ def _concat_feature_rows(rows, max_tokens=0, embed_dim=3584):
     return out
 
 
+def _infer_embed_dim(batch, modality_idx, default=3584):
+    for b in batch:
+        if len(b) > 4 and b[4] is not None:
+            return int(b[4][modality_idx])
+    for b in batch:
+        feat = b[0][modality_idx]
+        if feat is not None:
+            arr = np.asarray(feat)
+            if arr.ndim >= 1:
+                return int(arr.shape[-1])
+    return default
+
+
 def collate_both_bone(batch):
-    EMBED_DIM = 3584
+    IMG_DIM = _infer_embed_dim(batch, 0)
+    TXT_DIM = _infer_embed_dim(batch, 1)
 
     img_tokens = []
     img_masks = []
@@ -741,17 +784,17 @@ def collate_both_bone(batch):
     txt_masks = []
 
     for b in batch:
-        img_feat = _to_2d_tensor(b[0][0], EMBED_DIM)
-        txt_feat = _to_2d_tensor(b[0][1], EMBED_DIM)
+        img_feat = _to_2d_tensor(b[0][0], IMG_DIM)
+        txt_feat = _to_2d_tensor(b[0][1], TXT_DIM)
 
         if img_feat is None:
-            img_feat = torch.zeros(1, EMBED_DIM)
+            img_feat = torch.zeros(1, IMG_DIM)
             img_mask = torch.zeros(1, dtype=torch.long)
         else:
             img_mask = torch.ones(img_feat.size(0), dtype=torch.long)
 
         if txt_feat is None:
-            txt_feat = torch.zeros(1, EMBED_DIM)
+            txt_feat = torch.zeros(1, TXT_DIM)
             txt_mask = torch.zeros(1, dtype=torch.long)
         else:
             txt_mask = torch.ones(txt_feat.size(0), dtype=torch.long)
@@ -776,7 +819,8 @@ def collate_both_bone(batch):
 class BoneDataset(Dataset):
     def __init__(self, target, cohort_df, data_txt, data_img, silent=False,
                  img_dropout_prob=0.0, is_train=False, max_total_img_tokens=256,
-                 multitask=False, group_label_col='label_group', icd_label_col='label_icd'):
+                 multitask=False, group_label_col='label_group', icd_label_col='label_icd',
+                 img_feat_dim=3584, txt_feat_dim=3584):
         super().__init__()
         self.data = []
 
@@ -790,6 +834,8 @@ class BoneDataset(Dataset):
         self.img_dropout_prob = img_dropout_prob if is_train else 0.0
         self.is_train = is_train
         self.max_total_img_tokens = max_total_img_tokens
+        self.img_feat_dim = img_feat_dim
+        self.txt_feat_dim = txt_feat_dim
 
         for _, row in cohort_df.iterrows():
             hadm = row['HADM_ID']
@@ -813,7 +859,7 @@ class BoneDataset(Dataset):
                     x_img = _concat_feature_rows(
                         img_row['vector'].tolist(),
                         max_tokens=self.max_total_img_tokens,
-                        embed_dim=3584,
+                        embed_dim=np.asarray(next((v for v in data_img.values() if v is not None), np.zeros((1, 3584)))).shape[-1] if isinstance(data_img, dict) else 3584,
                     )
                 else:
                     x_img = None
@@ -823,20 +869,20 @@ class BoneDataset(Dataset):
             if target == 'trim_missing' and x_img is None:
                 continue
                 
-            self.data.append([(x_img, x_txt), label, hadm, 1])
+            self.data.append([(x_img, x_txt), label, hadm, 1, (self.img_feat_dim, self.txt_feat_dim)])
 
     def __len__(self):
         return len(self.data)
 
     def __getitem__(self, idx):
-        (x_img, x_txt), label, hadm, window = self.data[idx]
+        (x_img, x_txt), label, hadm, window, feat_dims = self.data[idx]
 
         if self.img_dropout_prob > 0.0 and x_img is not None and np.random.rand() < self.img_dropout_prob:
             # Simulate a missing image for this sample on this access.
             # Original self.data is left untouched, so this re-randomizes every epoch.
             x_img = None
 
-        return [(x_img, x_txt), label, hadm, window]
+        return [(x_img, x_txt), label, hadm, window, feat_dims]
 
 
 

@@ -18,6 +18,8 @@ def parse_args():
     parser.add_argument("--max_txt_tokens", type=int, default=128)
     parser.add_argument("--max_img_tokens", type=int, default=128)
     parser.add_argument("--max_images_per_sample", type=int, default=4)
+    parser.add_argument("--skip_text", action="store_true", help="Skip text encoding and do not write --output_notes")
+    parser.add_argument("--skip_images", action="store_true", help="Skip image encoding and do not write --output_images")
     return parser.parse_args()
 
 
@@ -102,10 +104,10 @@ def main():
     for idx, row in df.iterrows():
         hadm_id = row["HADM_ID"]
         note_text = row["clinical_note"]
-        image_paths = parse_image_paths(row)[:args.max_images_per_sample]
+        image_paths = [] if args.skip_images else parse_image_paths(row)[:args.max_images_per_sample]
         
         # 1. Encode text
-        if model is not None and processor is not None:
+        if not args.skip_text and model is not None and processor is not None:
             try:
                 text_inputs = processor(text=[note_text], return_tensors="pt", padding=True, truncation=True)
                 text_inputs = {k: v.to(device) for k, v in text_inputs.items()}
@@ -131,17 +133,20 @@ def main():
                     ###
             except Exception as ex:
                 raise RuntimeError(f"Error encoding text for HADM_ID {hadm_id}: {ex}") from ex
-        else:
+        elif not args.skip_text:
             text_emb = np.random.randn(args.max_txt_tokens, 3584).astype(np.float32)
+        else:
+            text_emb = None
             
-        notes_data.append({
-            "HADM_ID": hadm_id,
-            "vector": text_emb
-        })
+        if not args.skip_text:
+            notes_data.append({
+                "HADM_ID": hadm_id,
+                "vector": text_emb
+            })
         
         # 2. Encode image(s), if present. Multiple rows with the same HADM_ID are
         # intentional; BoneDataset concatenates them into one visit-level token sequence.
-        if not image_paths:
+        if not args.skip_images and not image_paths:
             images_data.append({"HADM_ID": hadm_id, "image_path": "", "vector": None})
 
         for img_rel_path in image_paths:
@@ -193,17 +198,21 @@ def main():
             print(f"Encoded {idx + 1}/{len(df)} samples...")
             
     # Save encoded pickle dataframes
-    notes_df = pd.DataFrame(notes_data)
-    images_df = pd.DataFrame(images_data)
-    
-    with open(args.output_notes, "wb") as f:
-        pickle.dump(notes_df, f)
-        
-    with open(args.output_images, "wb") as f:
-        pickle.dump(images_df, f)
-        
-    print(f"Encoded text saved to {args.output_notes}")
-    print(f"Encoded images saved to {args.output_images}")
+    if not args.skip_text:
+        notes_df = pd.DataFrame(notes_data)
+        with open(args.output_notes, "wb") as f:
+            pickle.dump(notes_df, f)
+        print(f"Encoded text saved to {args.output_notes}")
+    else:
+        print("Skipped text encoding")
+
+    if not args.skip_images:
+        images_df = pd.DataFrame(images_data)
+        with open(args.output_images, "wb") as f:
+            pickle.dump(images_df, f)
+        print(f"Encoded images saved to {args.output_images}")
+    else:
+        print("Skipped image encoding")
 
 if __name__ == "__main__":
     main()

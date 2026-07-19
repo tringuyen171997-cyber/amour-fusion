@@ -10,6 +10,7 @@ from modules import ExpModule, init_trainer
 
 from options import args 
 from bone_labels import BONE_CLASS_NAMES_VI
+from icd_utils import close_match_scores
 
 logging.basicConfig(format='%(asctime)s %(levelname)s: %(message)s', level=logging.INFO, datefmt='%m/%d %I:%M:%S %p')
 
@@ -20,7 +21,7 @@ import pandas as pd
 import torch
 import matplotlib.pyplot as plt
 import seaborn as sns
-from sklearn.metrics import confusion_matrix, classification_report
+from sklearn.metrics import confusion_matrix, classification_report, accuracy_score, f1_score
 
 def load_class_names(label_map_path=""):
     if not label_map_path:
@@ -30,6 +31,8 @@ def load_class_names(label_map_path=""):
     with open(label_map_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
     id_to_label = payload.get("id_to_label", payload)
+    if "icd" in payload and "id_to_label" not in payload:
+        id_to_label = payload["icd"].get("id_to_label", payload["icd"])
     items = sorted((int(k), str(v)) for k, v in id_to_label.items())
     return [name for _, name in items]
 
@@ -115,7 +118,62 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
 
 
 
-def init_backbone_from_checkpoint(model, ckpt_path):
+
+def evaluate_multitask_predict_output(output, icd_only=False, score_mode="icd", icd_id_to_label=None, icd_to_group=None):
+    logits_group, logits_icd, labels = [], [], []
+    for item in output:
+        logits, y = item[0], item[1]
+        logits_group.append(logits['group'].detach().cpu())
+        logits_icd.append(logits['icd'].detach().cpu())
+        labels.append(y.detach().cpu())
+    logits_group = torch.cat(logits_group)
+    logits_icd = torch.cat(logits_icd)
+    labels = torch.cat(labels)
+    y_group = labels[:, 0].numpy()
+    y_icd = labels[:, 1].numpy()
+    pred_group = torch.argmax(logits_group, dim=-1).numpy()
+    pred_icd = torch.argmax(logits_icd, dim=-1).numpy()
+    icd_mask = y_icd >= 0
+    scores = {
+        'group_acc': accuracy_score(y_group, pred_group),
+        'group_f1_macro': f1_score(y_group, pred_group, average='macro', labels=np.unique(y_group), zero_division=0),
+        'group_f1_micro': f1_score(y_group, pred_group, average='micro', labels=np.unique(y_group), zero_division=0),
+    }
+    if icd_mask.any():
+        scores.update({
+            'icd_acc': accuracy_score(y_icd[icd_mask], pred_icd[icd_mask]),
+            'icd_f1_macro': f1_score(y_icd[icd_mask], pred_icd[icd_mask], average='macro', labels=np.unique(y_icd[icd_mask]), zero_division=0),
+            'icd_f1_micro': f1_score(y_icd[icd_mask], pred_icd[icd_mask], average='micro', zero_division=0),
+        })
+        if icd_id_to_label is not None:
+            scores.update(close_match_scores(
+                y_icd[icd_mask], pred_icd[icd_mask],
+                id_to_code=icd_id_to_label,
+                icd_to_group=icd_to_group,
+                prefix='icd',
+            ))
+    else:
+        scores.update({'icd_acc': 0.0, 'icd_f1_macro': 0.0, 'icd_f1_micro': 0.0})
+    if not icd_only:
+        print('Eval results [group head]')
+        print('Acc\tMacroF1\tMicroF1')
+        print(f"{scores['group_acc']:.3f}\t{scores['group_f1_macro']:.3f}\t{scores['group_f1_micro']:.3f}")
+    print('Eval results [diagnosis head]')
+    print('Acc\tMacroF1\tMicroF1')
+    print(f"{scores['icd_acc']:.3f}\t{scores['icd_f1_macro']:.3f}\t{scores['icd_f1_micro']:.3f}")
+    if 'icd_family2_acc' in scores:
+        print('Close ICD metrics (only for real ICD labels)')
+        print('Family2Acc\tChapterAcc\tSameGroupAcc')
+        print(f"{scores['icd_family2_acc']:.3f}\t{scores['icd_chapter_acc']:.3f}\t{scores['icd_same_group_acc']:.3f}")
+    if icd_only or score_mode == 'icd':
+        main_score = scores['icd_f1_macro']
+    elif score_mode == 'group':
+        main_score = scores['group_f1_macro']
+    else:
+        main_score = 0.5 * (scores['group_f1_macro'] + scores['icd_f1_macro'])
+    return main_score, scores
+
+def init_backbone_from_checkpoint(model, ckpt_path, include_heads=False):
     if not ckpt_path:
         return
     if not os.path.exists(ckpt_path):
@@ -127,7 +185,7 @@ def init_backbone_from_checkpoint(model, ckpt_path):
     filtered = {}
     skipped = []
     for key, value in state_dict.items():
-        if "output_layer" in key:
+        if "output_layer" in key and not include_heads:
             skipped.append(key)
             continue
         if key in current and tuple(current[key].shape) == tuple(value.shape):
@@ -146,6 +204,45 @@ def init_backbone_from_checkpoint(model, ckpt_path):
     if head_missing:
         print("[init_backbone_ckpt] classifier head left randomly initialized")
 
+
+
+def print_model_architecture(model, args):
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print("\n" + "=" * 80)
+    print("AMOUR FUSION MODEL ARCHITECTURE")
+    print("=" * 80)
+    print(f"task={args.task} modality={args.modality} multitask={getattr(args, 'multitask', False)}")
+    if getattr(args, 'multitask', False):
+        print(f"group classes={getattr(args, 'group_num_classes', 'unknown')}")
+        print(f"diagnosis classes={getattr(args, 'icd_num_classes', 'unknown')}")
+    else:
+        print(f"classes={getattr(args, 'num_classes', 'unknown')}")
+    print(
+        "input dims: "
+        f"image_feature_dim={getattr(args, 'img_feat_dim', 'unknown')}, "
+        f"text_feature_dim={getattr(args, 'txt_feat_dim', 'unknown')}"
+    )
+    print(
+        "hidden sizes/layers: "
+        f"ts_size={getattr(args, 'ts_size', 'unknown')}, "
+        f"txt_size={getattr(args, 'txt_size', 'unknown')}, "
+        f"ts_layers={getattr(args, 'num_layer_ts', 'unknown')}, "
+        f"txt_layers={getattr(args, 'num_layer_txt', 'unknown')}, "
+        f"cross_layers={getattr(args, 'num_layer_cross', 'unknown')}, "
+        f"heads={getattr(args, 'num_attention_heads', 'unknown')}, "
+        f"dropout={getattr(args, 'dropout', 'unknown')}"
+    )
+    print(
+        "token caps: "
+        f"max_total_img_tokens={getattr(args, 'max_total_img_tokens', 'unknown')}, "
+        f"max_position_embeddings={getattr(args, 'max_position_embeddings', 'unknown')}"
+    )
+    print(f"parameters: total={total_params:,}, trainable={trainable_params:,}")
+    print("\nModule tree:")
+    print(model.model)
+    print("=" * 80 + "\n")
+
 def main_run(args, dm=None, seed=None):
 
     if seed is not None:
@@ -155,9 +252,14 @@ def main_run(args, dm=None, seed=None):
     if dm is None:
         dm = ExpDataModule(args)
         dm.setup()
-    class_names = load_class_names(getattr(args, 'label_map_path', ''))
+    class_names = None if getattr(args, 'multitask', False) else load_class_names(getattr(args, 'label_map_path', ''))
     model = ExpModule(args)
-    init_backbone_from_checkpoint(model, getattr(args, 'init_backbone_ckpt', ''))
+    print_model_architecture(model, args)
+    init_backbone_from_checkpoint(
+        model,
+        getattr(args, 'init_backbone_ckpt', ''),
+        include_heads=getattr(args, 'init_include_heads', False),
+    )
 
     if args.task != 'bone_class' and args.modality != 'text' and getattr(args, 'baseline_type', None) != 'early':
         model.model.grud._init_x_mean(dm.X_mean)
@@ -167,7 +269,16 @@ def main_run(args, dm=None, seed=None):
     trainer.fit(model, dm)
 
     output = trainer.predict(model, dataloaders=dm.test_dataloader(), ckpt_path='best')
-    main_score, scores = evaluate_predict_output(output, args.task)
+    if getattr(args, 'multitask', False):
+        main_score, scores = evaluate_multitask_predict_output(
+            output,
+            icd_only=getattr(args, 'icd_only', False),
+            score_mode=getattr(args, 'multitask_score', 'icd'),
+            icd_id_to_label=getattr(args, 'icd_id_to_label', None),
+            icd_to_group=getattr(args, 'icd_to_group', None),
+        )
+    else:
+        main_score, scores = evaluate_predict_output(output, args.task)
 
     # Optional: measure robustness to a fully-missing image modality at eval time.
     if getattr(args, 'eval_missing_image', False) and args.task == 'bone_class':
@@ -175,7 +286,16 @@ def main_run(args, dm=None, seed=None):
         output_missing_img = trainer.predict(
             model, dataloaders=dm.test_dataloader_missing_image(), ckpt_path='best'
         )
-        missing_img_score, missing_img_scores = evaluate_predict_output(output_missing_img, args.task)
+        if getattr(args, 'multitask', False):
+            missing_img_score, missing_img_scores = evaluate_multitask_predict_output(
+                output_missing_img,
+                icd_only=getattr(args, 'icd_only', False),
+                score_mode=getattr(args, 'multitask_score', 'icd'),
+                icd_id_to_label=getattr(args, 'icd_id_to_label', None),
+                icd_to_group=getattr(args, 'icd_to_group', None),
+            )
+        else:
+            missing_img_score, missing_img_scores = evaluate_predict_output(output_missing_img, args.task)
         logging.info(f'[missing-image eval] main_score={missing_img_score:.4f}  scores={missing_img_scores}')
     # -------------------------------------------------------------
     try:
@@ -183,6 +303,9 @@ def main_run(args, dm=None, seed=None):
         all_trues = []
         all_preds = []
         all_probs = []
+
+        if getattr(args, 'multitask', False):
+            return main_score, scores
 
         for batch_out in output:
             # Handle unpack structures depending on your predict_step return mapping
@@ -225,8 +348,11 @@ def main_run(args, dm=None, seed=None):
 def seed_runs(args):
 
     score_dicts = []
-    seeds = [3407, 34071, 34072, 340, 1234]
-    if args.debug: seeds = seeds[:2]
+    default_seeds = [3407, 34071, 34072, 340, 1234]
+    if getattr(args, 'seed', 3407) != 3407:
+        default_seeds = [int(args.seed)]
+    seeds = default_seeds[:max(1, int(getattr(args, 'num_seeds', 1)))]
+    if args.debug: seeds = seeds[:min(2, len(seeds))]
     for seed in seeds:
         main_score, scores = main_run(args, seed=seed)
         score_dicts.append(scores)

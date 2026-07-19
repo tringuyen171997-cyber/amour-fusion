@@ -32,7 +32,8 @@ def add_task_args(parent_parser):
                         help="For bone_class, train shared fusion backbone with group and ICD heads.")
     parser.add_argument("--icd_only", action="store_const", const=True, default=False,
                         help="With --multitask, fine-tune/evaluate only ICD-labeled samples and optimize ICD MacroF1.")
-    parser.add_argument("--multitask_score", type=str, default="icd", choices=["icd", "group", "avg"],
+    parser.add_argument("--multitask_score", type=str, default="icd",
+                        choices=["icd", "group", "avg", "icd_family2", "icd_chapter", "icd_same_group"],
                         help="Validation/checkpoint score for multitask bone_class runs.")
     parser.add_argument("--group_label_col", type=str, default="label_group")
     parser.add_argument("--icd_label_col", type=str, default="label_icd")
@@ -55,6 +56,18 @@ def add_task_args(parent_parser):
                         help="Use ICD label descriptions as attention queries over fused patient text/image tokens.")
     parser.add_argument("--icd_label_attention_alpha", type=float, default=1.0,
                         help="Weight for label-wise attention ICD logits added to the learned classifier logits.")
+    parser.add_argument("--use_icd_hier_soft_loss", action="store_const", const=True, default=False,
+                        help="For multitask bone_class, add a soft ICD loss that gives small target mass to related ICD codes.")
+    parser.add_argument("--icd_hier_loss_weight", type=float, default=0.2,
+                        help="Weight of the hierarchy-aware soft ICD loss added on top of exact ICD CrossEntropy.")
+    parser.add_argument("--icd_soft_exact", type=float, default=0.75,
+                        help="Soft-target mass kept on the exact ICD class.")
+    parser.add_argument("--icd_soft_family", type=float, default=0.15,
+                        help="Soft-target mass shared by same first-two-character ICD family classes, e.g. S51/S52.")
+    parser.add_argument("--icd_soft_chapter", type=float, default=0.05,
+                        help="Soft-target mass shared by same first-character ICD chapter classes, e.g. S/M/T.")
+    parser.add_argument("--icd_soft_group", type=float, default=0.05,
+                        help="Soft-target mass shared by ICD classes mapped to the same disease group.")
 
     # Imbalance-handling toggles for bone_class. Default both OFF so you can
     # A/B test: sampler alone, loss-weight alone, both, or neither.
@@ -77,6 +90,8 @@ def add_task_args(parent_parser):
     parser.add_argument("--max_txt_tokens", type=int, default=128)
     parser.add_argument("--max_images_per_sample", type=int, default=4,
                         help="Encoder-time cap for number of images encoded per sample when image_paths is a list.")
+    parser.add_argument("--eval_split", type=str, default="test", choices=["train", "val", "test"],
+                        help="For src/evaluate.py, choose which split to export predictions for.")
 
     return parent_parser
 
@@ -120,6 +135,10 @@ def add_train_args(parent_parser):
     parser.add_argument('--epochs', default=100, type=int)
 
     parser.add_argument('--device', type=int, default=0)
+    parser.add_argument('--seed', type=int, default=3407,
+                        help='First/random seed to run. Used with --num_seeds.')
+    parser.add_argument('--num_seeds', type=int, default=1,
+                        help='Number of seeds to run. Use 1 for normal GPU experiments; use 5 for final multi-seed reporting.')
 
     parser.add_argument('--silent', action="store_const", const=True, default=False)
     parser.add_argument('--debug', '-D', action="store_const", const=True, default=False)
@@ -127,6 +146,8 @@ def add_train_args(parent_parser):
     parser.add_argument('--load_ckpt', "-L", default="", type=str)
     parser.add_argument('--init_backbone_ckpt', default="", type=str,
                         help="Initialize compatible non-head weights from a previous bone_class checkpoint, e.g. Nhóm bệnh -> ICD.")
+    parser.add_argument('--init_include_heads', action="store_const", const=True, default=False,
+                        help="When using --init_backbone_ckpt, also load compatible classifier heads instead of skipping them.")
     
     return parent_parser
 

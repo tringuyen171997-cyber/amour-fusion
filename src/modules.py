@@ -1,4 +1,5 @@
 import torch, os, random
+from datetime import datetime
 import torch.nn as nn 
 import pytorch_lightning as pl
 from pytorch_lightning.loggers import TensorBoardLogger
@@ -6,14 +7,18 @@ from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping
 
 from layers import init_model
 from eval_utils import Evaluator
+from icd_utils import close_match_scores
 
 class ExpModule(pl.LightningModule):
 
     def __init__(self, args):
         super().__init__()
 
+        args.class_weights = None
+        args.icd_class_weights = None
+
         # compute weights (only if explicitly requested via --use_weighted_loss):
-        if args.task == 'bone_class' and getattr(args, 'use_weighted_loss', False) and hasattr(args, 'metadata_csv'):
+        if args.task == 'bone_class' and getattr(args, 'use_weighted_loss', False) and hasattr(args, 'metadata_csv') and not getattr(args, 'multitask', False):
             import pandas as pd
             import numpy as np
 
@@ -42,8 +47,22 @@ class ExpModule(pl.LightningModule):
 
             # Save it to arguments so layers.py can read it
             args.class_weights = class_weights
-        else:
-            args.class_weights = None
+
+        if args.task == 'bone_class' and getattr(args, 'multitask', False) and getattr(args, 'use_icd_weighted_loss', False):
+            import pandas as pd
+            import numpy as np
+
+            df = pd.read_csv(args.metadata_csv)
+            train_df = df[(df['split'] == 'train') & (df[args.icd_label_col].astype(int) >= 0)]
+            max_class = int(df[df[args.icd_label_col].astype(int) >= 0][args.icd_label_col].max())
+            classes = list(range(max_class + 1))
+            counts = train_df[args.icd_label_col].astype(int).value_counts().to_dict()
+            class_counts = np.array([counts.get(c, 1) for c in classes], dtype=np.float64)
+            weights = 1.0 / np.power(class_counts, float(getattr(args, 'icd_weight_smoothing', 0.5)))
+            weights = weights / weights.min()
+            args.icd_class_weights = weights.tolist()
+            print(f"[use_diagnosis_weighted_loss] diagnosis class counts (train): {dict(zip(classes, class_counts.astype(int).tolist()))}")
+            print(f"[use_diagnosis_weighted_loss] smoothing={args.icd_weight_smoothing}, weights: {[round(w,3) for w in args.icd_class_weights]}")
 
         ###
 
@@ -123,7 +142,11 @@ class ExpModule(pl.LightningModule):
         if self.fusion:
             if hasattr(self.model.fusion, 'train_stage'): self.model.fusion.train_stage=False 
         self.log('valid_loss', loss, batch_size=self.batch_size)
-        val_output = {'loss': loss, 'logits': logits.detach(), 'y': y}
+        if isinstance(logits, dict):
+            stored_logits = {k: v.detach() for k, v in logits.items()}
+        else:
+            stored_logits = logits.detach()
+        val_output = {'loss': loss, 'logits': stored_logits, 'y': y}
         self.validation_step_outputs.append(val_output)
         return val_output
 
@@ -139,27 +162,87 @@ class ExpModule(pl.LightningModule):
         if len(outputs) == 0:
             return
             
-        all_logits, all_y = [], []
-        for d in outputs:
-            all_logits.append(d['logits'])
-            all_y.append(d['y'])
-
-        logits = torch.cat(all_logits).detach().cpu()
+        all_y = [d['y'] for d in outputs]
         y = torch.cat(all_y).cpu()
-        
-        scores, line = self.scorer.eval_all_scores(logits, y)
-        # score = scores[self.scorer.score_main]
-        if self.hparams.task == 'bone_class':
-            # Check your printout headers: if it prints as 'MacroF1', use 'MacroF1'. 
-            # If it throws a KeyError, change this string to 'f1_macro' or 'macrof1'.
-            score = scores.get('MacroF1', scores.get('f1_macro', scores.get('macrof1')))
-        else:
-            score = scores[self.scorer.score_main]
-        self.log('valid_score', score)
 
-        if not self.hparams.silent:
-            print(line)
-            
+        first_logits = outputs[0]['logits']
+        if isinstance(first_logits, dict):
+            logits_group = torch.cat([d['logits']['group'] for d in outputs]).detach().cpu()
+            logits_icd = torch.cat([d['logits']['icd'] for d in outputs]).detach().cpu()
+            y_group = y[:, 0]
+            y_icd = y[:, 1]
+
+            scores_group, line_group = self.scorer.eval_all_scores(logits_group, y_group)
+            icd_mask = y_icd >= 0
+            close_scores = {}
+            if icd_mask.any():
+                scores_icd, line_icd = self.scorer.eval_all_scores(logits_icd[icd_mask], y_icd[icd_mask])
+                score_icd = scores_icd.get('f1_macro', scores_icd.get('MacroF1'))
+                pred_icd = torch.argmax(logits_icd[icd_mask], dim=-1).numpy()
+                true_icd = y_icd[icd_mask].numpy()
+                if getattr(self.hparams, 'fine_label_is_icd', False):
+                    close_scores = close_match_scores(
+                        true_icd,
+                        pred_icd,
+                        id_to_code=getattr(self.hparams, 'icd_id_to_label', None),
+                        icd_to_group=getattr(self.hparams, 'icd_to_group', None),
+                        prefix='icd',
+                    )
+                else:
+                    close_scores = {'icd_family2_acc': 0.0, 'icd_chapter_acc': 0.0, 'icd_same_group_acc': 0.0}
+            else:
+                line_icd = 'No diagnosis-labeled validation samples in this epoch.'
+                score_icd = torch.tensor(0.0)
+                close_scores = {'icd_family2_acc': 0.0, 'icd_chapter_acc': 0.0, 'icd_same_group_acc': 0.0}
+            score_group = scores_group.get('f1_macro', scores_group.get('MacroF1'))
+            score_mode = getattr(self.hparams, 'multitask_score', 'icd')
+            if getattr(self.hparams, 'icd_only', False):
+                score = score_icd
+            elif score_mode == 'avg':
+                score = 0.5 * (score_group + score_icd)
+            elif score_mode == 'group':
+                score = score_group
+            elif score_mode == 'icd_family2':
+                score = torch.tensor(close_scores['icd_family2_acc'])
+            elif score_mode == 'icd_chapter':
+                score = torch.tensor(close_scores['icd_chapter_acc'])
+            elif score_mode == 'icd_same_group':
+                score = torch.tensor(close_scores['icd_same_group_acc'])
+            else:
+                score = score_icd
+            self.log('valid_score', score)
+            self.log('valid_group_macro_f1', score_group)
+            self.log('valid_diagnosis_macro_f1', score_icd)
+            if getattr(self.hparams, 'fine_label_is_icd', False):
+                self.log('valid_icd_macro_f1', score_icd)
+                self.log('valid_icd_family2_acc', close_scores['icd_family2_acc'])
+                self.log('valid_icd_chapter_acc', close_scores['icd_chapter_acc'])
+                self.log('valid_icd_same_group_acc', close_scores['icd_same_group_acc'])
+
+            if not self.hparams.silent:
+                if not getattr(self.hparams, 'icd_only', False):
+                    print('[group head]')
+                    print(line_group)
+                print('[diagnosis head]')
+                print(line_icd)
+                if getattr(self.hparams, 'fine_label_is_icd', False):
+                    print('[ICD close metrics]')
+                    print('Family2Acc	ChapterAcc	SameGroupAcc')
+                    print(f"{close_scores['icd_family2_acc']:.3f}	{close_scores['icd_chapter_acc']:.3f}	{close_scores['icd_same_group_acc']:.3f}")
+                print(f"[multitask] valid_score={score:.3f}")
+        else:
+            all_logits = [d['logits'] for d in outputs]
+            logits = torch.cat(all_logits).detach().cpu()
+            scores, line = self.scorer.eval_all_scores(logits, y)
+            if self.hparams.task == 'bone_class':
+                score = scores.get('MacroF1', scores.get('f1_macro', scores.get('macrof1')))
+            else:
+                score = scores[self.scorer.score_main]
+            self.log('valid_score', score)
+
+            if not self.hparams.silent:
+                print(line)
+
         self.validation_step_outputs.clear()
 
     
@@ -167,9 +250,12 @@ def init_trainer(args):
 
     RESULT_DIR = args.output_dir
 
-    version = str(random.randint(0, 2000))
+    version = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = os.path.join(RESULT_DIR, 'log', args.modality)
     model_dir = os.path.join(RESULT_DIR, 'model', args.modality, args.task, version)
+    print(f"[trainer] run version: {version}")
+    print(f"[trainer] checkpoint dir: {model_dir}")
+    print(f"[trainer] tensorboard log dir: {os.path.join(log_dir, args.task, version)}")
 
     metric = 'valid_score'
     mode = 'max'

@@ -7,11 +7,13 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 import torch
+from torch.utils.data import DataLoader
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
 
 from bone_labels import BONE_CLASS_NAMES_VI
 from data_utils import ExpDataModule
 from eval_utils import evaluate_predict_output
+from icd_utils import add_close_match_columns, close_match_scores
 from modules import ExpModule, init_trainer
 from options import args
 
@@ -33,6 +35,19 @@ def load_class_names(label_map_path=""):
 
 def load_icd_class_names(label_map_path=""):
     return load_class_names(label_map_path)
+
+
+def load_nested_class_names(label_map_path="", key="group"):
+    if not label_map_path:
+        return None
+    if not os.path.exists(label_map_path):
+        raise FileNotFoundError(f"Label map not found: {label_map_path}")
+    with open(label_map_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    nested = payload.get(key, {})
+    id_to_label = nested.get("id_to_label", nested)
+    items = sorted((int(k), str(v)) for k, v in id_to_label.items() if str(k).lstrip("-").isdigit())
+    return [name for _, name in items]
 
 
 def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_names=None,
@@ -71,6 +86,8 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
             "true_class": t_label,
             "predicted_class": p_label,
             "confidence": float(all_probs[i][p_label]),
+            "true_icd_prob": float(all_probs[i][t_label]),
+            "icd_nll": float(-np.log(max(float(all_probs[i][t_label]), 1e-12))),
             "correct": bool(t_label == p_label),
         }
         row.update({f"prob_class_{j}": float(prob) for j, prob in enumerate(all_probs[i])})
@@ -80,7 +97,7 @@ def run_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_na
     print(f"[✓] Exported all test predictions to: {predictions_path}")
 
 
-def evaluate_multitask_predict_output(output, icd_only=False, score_mode="icd"):
+def evaluate_multitask_predict_output(output, icd_only=False, score_mode="icd", icd_id_to_label=None, icd_to_group=None):
     logits_group, logits_icd, labels = [], [], []
     for item in output:
         logits, y = item[0], item[1]
@@ -106,18 +123,29 @@ def evaluate_multitask_predict_output(output, icd_only=False, score_mode="icd"):
             'icd_f1_macro': f1_score(y_icd[icd_mask], pred_icd[icd_mask], average='macro', labels=np.unique(y_icd[icd_mask]), zero_division=0),
             'icd_f1_micro': f1_score(y_icd[icd_mask], pred_icd[icd_mask], average='micro', zero_division=0),
         })
+        if icd_id_to_label is not None:
+            scores.update(close_match_scores(
+                y_icd[icd_mask], pred_icd[icd_mask],
+                id_to_code=icd_id_to_label,
+                icd_to_group=icd_to_group,
+                prefix='icd',
+            ))
     else:
         scores.update({'icd_acc': 0.0, 'icd_f1_macro': 0.0, 'icd_f1_micro': 0.0})
     if not icd_only:
         print('Eval results [group head]')
         print('Acc\tMacroF1\tMicroF1')
         print(f"{scores['group_acc']:.3f}\t{scores['group_f1_macro']:.3f}\t{scores['group_f1_micro']:.3f}")
-    print('Eval results [icd head]')
+    print('Eval results [diagnosis head]')
     print('Acc\tMacroF1\tMicroF1')
     if icd_mask.any():
         print(f"{scores['icd_acc']:.3f}\t{scores['icd_f1_macro']:.3f}\t{scores['icd_f1_micro']:.3f}")
+        if 'icd_family2_acc' in scores:
+            print('Close ICD metrics (only for real ICD labels)')
+            print('Family2Acc\tChapterAcc\tSameGroupAcc')
+            print(f"{scores['icd_family2_acc']:.3f}\t{scores['icd_chapter_acc']:.3f}\t{scores['icd_same_group_acc']:.3f}")
     else:
-        print("No ICD-labeled samples in this prediction output.")
+        print("No diagnosis-labeled samples in this prediction output.")
     if icd_only:
         score_mode = "icd"
     if score_mode == "group":
@@ -130,27 +158,38 @@ def evaluate_multitask_predict_output(output, icd_only=False, score_mode="icd"):
 
 
 def run_icd_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, class_names=None,
-                                output_dir="./output", min_support=1):
+                                output_dir="./output", min_support=1, icd_to_group=None,
+                                group_trues=None, group_preds=None, group_probs=None,
+                                group_class_names=None, metadata_csv=None):
     os.makedirs(output_dir, exist_ok=True)
     labels = list(range(all_probs.shape[1]))
     if class_names is not None and len(class_names) != len(labels):
         class_names = None
     name_lookup = class_names if class_names is not None else [str(label) for label in labels]
     print("\n" + "=" * 50)
-    print("       ICD HEAD — PER-CLASS DIAGNOSTIC          ")
+    print(" DIAGNOSIS HEAD — PER-CLASS DIAGNOSTIC          ")
     print("=" * 50)
     report_kwargs = {"labels": labels, "zero_division": 0, "output_dict": True}
     if class_names is not None:
         report_kwargs["target_names"] = class_names
     report_dict = classification_report(all_trues, all_preds, **report_kwargs)
     support = np.bincount(all_trues, minlength=len(labels))
-    rows = []
+    metric_rows = []
     for i, label in enumerate(labels):
         key = name_lookup[i] if class_names is not None else str(label)
         metrics = report_dict.get(key, {})
-        rows.append((name_lookup[i], int(support[label]), metrics.get('precision', 0.0),
-                     metrics.get('recall', 0.0), metrics.get('f1-score', 0.0)))
-    rows.sort(key=lambda row: row[1])
+        metric_rows.append({
+            "label_id": int(label),
+            "label": name_lookup[i],
+            "support": int(support[label]),
+            "precision": float(metrics.get('precision', 0.0)),
+            "recall": float(metrics.get('recall', 0.0)),
+            "f1": float(metrics.get('f1-score', 0.0)),
+        })
+    rows = sorted(
+        [(r["label"], r["support"], r["precision"], r["recall"], r["f1"]) for r in metric_rows],
+        key=lambda row: row[1],
+    )
     print(f"{'class':<12}{'support':>8}{'precision':>11}{'recall':>9}{'f1':>8}")
     for name, sup, precision, recall, f1 in rows:
         print(f"{name:<12}{sup:>8}{precision:>11.3f}{recall:>9.3f}{f1:>8.3f}")
@@ -164,13 +203,13 @@ def run_icd_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, clas
     cm_percent = np.divide(cm, row_sums, out=np.zeros_like(cm, dtype=float), where=row_sums != 0)
     plt.figure(figsize=(14, 12))
     sns.heatmap(cm_percent, annot=False, cmap="Blues", xticklabels=name_lookup, yticklabels=name_lookup)
-    plt.ylabel('Actual ICD code')
-    plt.xlabel('Predicted ICD code')
-    plt.title('ICD Head — Normalized Confusion Matrix')
+    plt.ylabel('Actual diagnosis label')
+    plt.xlabel('Predicted diagnosis label')
+    plt.title('Diagnosis Head — Normalized Confusion Matrix')
     matrix_path = os.path.join(output_dir, 'confusion_matrix_icd_diagnostic.png')
     plt.savefig(matrix_path, bbox_inches='tight')
     plt.close()
-    print(f"[✓] Saved ICD confusion matrix to: {matrix_path}")
+    print(f"[✓] Saved diagnosis confusion matrix to: {matrix_path}")
     records = []
     for i in range(len(all_hadms)):
         t_label, p_label = int(all_trues[i]), int(all_preds[i])
@@ -183,11 +222,64 @@ def run_icd_diagnostic_analysis(all_hadms, all_trues, all_preds, all_probs, clas
             "confidence": float(all_probs[i][p_label]),
             "correct": bool(t_label == p_label),
         }
+        if group_trues is not None and group_preds is not None and group_probs is not None:
+            g_true = int(group_trues[i])
+            g_pred = int(group_preds[i])
+            row.update({
+                "true_group_class": g_true,
+                "predicted_group_class": g_pred,
+                "group_confidence": float(group_probs[i][g_pred]),
+                "group_label_confidence": float(group_probs[i][g_true]),
+                "group_correct": bool(g_true == g_pred),
+            })
+            if group_class_names is not None and g_true < len(group_class_names) and g_pred < len(group_class_names):
+                row["true_group_name"] = group_class_names[g_true]
+                row["predicted_group_name"] = group_class_names[g_pred]
         row.update({f"prob_icd_{j}": float(prob) for j, prob in enumerate(all_probs[i])})
         records.append(row)
+    pred_df = pd.DataFrame(records)
+    if class_names is not None:
+        pred_df = add_close_match_columns(
+            pred_df,
+            true_col='true_icd_class',
+            pred_col='predicted_icd_class',
+            id_to_code=class_names,
+            icd_to_group=icd_to_group,
+        )
     preds_path = os.path.join(output_dir, "test_predictions_icd.csv")
-    pd.DataFrame(records).to_csv(preds_path, index=False)
-    print(f"[✓] Exported ICD test predictions to: {preds_path}\n")
+    pred_df.to_csv(preds_path, index=False, encoding='utf-8-sig')
+
+    review_df = pred_df.copy()
+    if metadata_csv and os.path.exists(metadata_csv):
+        meta = pd.read_csv(metadata_csv)
+        keep_cols = [c for c in [
+            "HADM_ID", "diagnosis_raw", "fallback_diagnosis", "label_icd_text",
+            "label_group_text", "clinical_note", "split"
+        ] if c in meta.columns]
+        meta_small = meta[keep_cols].drop_duplicates("HADM_ID")
+        review_df = review_df.merge(meta_small, left_on="hadm_id", right_on="HADM_ID", how="left")
+    compact_cols = pd.DataFrame({
+        "HADM_ID": review_df["hadm_id"],
+        "doctor_diagnosis_raw": review_df.get("diagnosis_raw", pd.Series([""] * len(review_df))),
+        "predicted_label": review_df["predicted_icd_name"],
+        "true_label": review_df["true_icd_name"],
+    })
+    compact_wrong = compact_cols[compact_cols["predicted_label"] != compact_cols["true_label"]].copy()
+    metrics_df = pd.DataFrame(metric_rows).sort_values(["support", "f1", "label"], ascending=[True, True, True])
+    xlsx_path = os.path.join(output_dir, "diagnosis_prediction_review.xlsx")
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        metrics_df.to_excel(writer, index=False, sheet_name="per_label_metrics")
+        compact_cols.to_excel(writer, index=False, sheet_name="all_predictions_4col")
+        compact_wrong.to_excel(writer, index=False, sheet_name="wrong_predictions_4col")
+        review_cols = [c for c in [
+            "hadm_id", "diagnosis_raw", "fallback_diagnosis", "true_icd_name",
+            "predicted_icd_name", "confidence", "correct", "true_group_name",
+            "predicted_group_name", "group_correct", "label_group_text", "split", "clinical_note"
+        ] if c in review_df.columns]
+        review_df[review_cols].to_excel(writer, index=False, sheet_name="detailed_review")
+
+    print(f"[✓] Exported diagnosis test predictions to: {preds_path}")
+    print(f"[✓] Exported diagnosis Excel review to: {xlsx_path}\n")
 
 logging.basicConfig(
     format='%(asctime)s %(levelname)s: %(message)s',
@@ -239,16 +331,20 @@ def collect_single_head_diagnostics(output, output_dir, class_names=None):
 
 
 def collect_multitask_icd_diagnostics(output, args):
-    icd_class_names = load_icd_class_names(
-        getattr(args, 'icd_label_map_path', '') or getattr(args, 'label_map_path', '')
-    )
+    label_map_path = getattr(args, 'icd_label_map_path', '') or getattr(args, 'label_map_path', '')
+    icd_class_names = load_icd_class_names(label_map_path)
+    group_class_names = load_nested_class_names(label_map_path, key="group")
     all_hadms, all_icd_true, all_icd_pred, all_icd_probs = [], [], [], []
+    all_group_true, all_group_pred, all_group_probs = [], [], []
     for item in output:
         logits, y, stay = item[0], item[1], item[2]
+        y_group = y[:, 0].detach().cpu().numpy()
         y_icd = y[:, 1].detach().cpu().numpy()
         icd_mask = y_icd >= 0
         if not icd_mask.any():
             continue
+        group_probs = torch.softmax(logits['group'].detach().cpu(), dim=-1).numpy()[icd_mask]
+        group_preds = np.argmax(group_probs, axis=-1)
         probs = torch.softmax(logits['icd'].detach().cpu(), dim=-1).numpy()[icd_mask]
         preds = np.argmax(probs, axis=-1)
         trues = y_icd[icd_mask]
@@ -257,6 +353,9 @@ def collect_multitask_icd_diagnostics(output, args):
         all_icd_true.extend(trues.tolist())
         all_icd_pred.extend(preds.tolist())
         all_icd_probs.extend(probs.tolist())
+        all_group_true.extend(y_group[icd_mask].astype(int).tolist())
+        all_group_pred.extend(group_preds.astype(int).tolist())
+        all_group_probs.extend(group_probs.tolist())
 
     if all_icd_true:
         run_icd_diagnostic_analysis(
@@ -267,8 +366,13 @@ def collect_multitask_icd_diagnostics(output, args):
             class_names=icd_class_names,
             output_dir=args.output_dir,
             min_support=10,
+            icd_to_group=getattr(args, 'icd_to_group', None),
+            group_trues=np.asarray(all_group_true, dtype=int),
+            group_preds=np.asarray(all_group_pred, dtype=int),
+            group_probs=np.vstack(all_group_probs),
+            group_class_names=group_class_names,
+            metadata_csv=getattr(args, 'metadata_csv', None),
         )
-
 
 def run_loader_eval(model, trainer, loader, args, title):
     logging.info(f"Starting prediction: {title}")
@@ -280,6 +384,8 @@ def run_loader_eval(model, trainer, loader, args, title):
             output,
             icd_only=getattr(args, 'icd_only', False),
             score_mode=getattr(args, 'multitask_score', 'icd'),
+            icd_id_to_label=getattr(args, 'icd_id_to_label', None),
+            icd_to_group=getattr(args, 'icd_to_group', None),
         )
         collect_multitask_icd_diagnostics(output, args)
     else:
@@ -289,6 +395,22 @@ def run_loader_eval(model, trainer, loader, args, title):
 
     print(f"[eval] main_score={main_score:.4f} scores={scores}")
     return main_score, scores
+
+
+def get_eval_loader_for_split(dm, args):
+    split = getattr(args, 'eval_split', 'test')
+    if split == 'test':
+        return dm.test_dataloader()
+    if split == 'val':
+        return dm.val_dataloader()
+    if split == 'train':
+        return DataLoader(
+            dm.train_dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            collate_fn=dm.my_collate_fn,
+        )
+    raise ValueError(f"Unsupported --eval_split={split}")
 
 
 def main():
@@ -301,7 +423,7 @@ def main():
     model.eval()
 
     trainer = init_trainer(args)
-    run_loader_eval(model, trainer, dm.test_dataloader(), args, title='test')
+    run_loader_eval(model, trainer, get_eval_loader_for_split(dm, args), args, title=getattr(args, 'eval_split', 'test'))
 
     if getattr(args, 'eval_missing_image', False) and args.task == 'bone_class':
         run_loader_eval(

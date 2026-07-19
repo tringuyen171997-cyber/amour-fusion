@@ -5,6 +5,8 @@ from torch.nn.parameter import Parameter
 from typing import Tuple, Optional
 import numpy as np
 
+from icd_utils import build_icd_soft_target_matrix
+
 
 def _get_clones(module, N):
     return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
@@ -481,6 +483,28 @@ class FusionModel(nn.Module):
             else:
                 self.icd_to_group = None
 
+            self.use_icd_hier_soft_loss = bool(getattr(config, 'use_icd_hier_soft_loss', False))
+            self.icd_hier_loss_weight = float(getattr(config, 'icd_hier_loss_weight', 0.2))
+            if self.use_icd_hier_soft_loss:
+                id_to_code = getattr(config, 'icd_id_to_label', None)
+                if id_to_code is None or len(id_to_code) != icd_classes:
+                    raise ValueError(
+                        f"--use_icd_hier_soft_loss requires icd_id_to_label length {icd_classes}, got {id_to_code}"
+                    )
+                soft_targets = build_icd_soft_target_matrix(
+                    id_to_code,
+                    icd_to_group=icd_to_group,
+                    exact_mass=getattr(config, 'icd_soft_exact', 0.75),
+                    family_mass=getattr(config, 'icd_soft_family', 0.15),
+                    chapter_mass=getattr(config, 'icd_soft_chapter', 0.05),
+                    group_mass=getattr(config, 'icd_soft_group', 0.05),
+                )
+                self.register_buffer(
+                    'icd_soft_targets', torch.tensor(soft_targets, dtype=torch.float32), persistent=False
+                )
+            else:
+                self.icd_soft_targets = None
+
             self.criterion_group = nn.CrossEntropyLoss()
             if hasattr(config, 'icd_class_weights') and config.icd_class_weights is not None:
                 icd_weights = torch.tensor(config.icd_class_weights, dtype=torch.float32)
@@ -584,8 +608,15 @@ class FusionModel(nn.Module):
             target_group = target[:, 0].long()
             target_icd = target[:, 1].long()
             loss_group = self.criterion_group(logits_group, target_group)
-            if (target_icd >= 0).any():
+            icd_mask = target_icd >= 0
+            if icd_mask.any():
                 loss_icd = self.criterion_icd(logits_icd, target_icd)
+                if self.use_icd_hier_soft_loss and self.icd_hier_loss_weight > 0:
+                    valid_logits = logits_icd[icd_mask]
+                    valid_targets = target_icd[icd_mask]
+                    soft_targets = self.icd_soft_targets.to(valid_logits.device)[valid_targets]
+                    soft_loss = -(soft_targets * F.log_softmax(valid_logits, dim=-1)).sum(dim=-1).mean()
+                    loss_icd = loss_icd + self.icd_hier_loss_weight * soft_loss
             else:
                 loss_icd = logits_icd.sum() * 0.0
             loss = loss_icd if self.icd_only else loss_group + self.icd_loss_weight * loss_icd
